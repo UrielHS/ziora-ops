@@ -7,7 +7,9 @@ import { Avatar, Badge, btn, Card, cn, Field, inputCls, PageHeader, Select } fro
 import { ActionForm, Modal, Submit } from "@/components/ui/form";
 import { db } from "@/db";
 import { listUsers, userOptions } from "@/db/queries";
-import { contactConsents, demoRequests, cityEnum, contacts, contactSourceEnum, contactTagEnum, contactTags, sequences } from "@/db/schema";
+import { accountContacts, accounts, contactConsents, demoRequests, cityEnum, contacts, contactSourceEnum, contactTagEnum, contactTags, sequences } from "@/db/schema";
+import { ActiveFilters } from "@/components/filters";
+import { contactEventFilter, listContactEvents } from "@/domain/contacts";
 import { fmtDate } from "@/lib/format";
 import { CITY, CONTACT_SOURCE, CONTACT_TAG } from "@/lib/labels";
 import { DeleteButton } from "@/components/ui/delete-button";
@@ -17,7 +19,10 @@ import { requirePagePermission } from "@/lib/session";
 
 export const dynamic = "force-dynamic";
 const PAGE = 40;
-type SP = { q?: string; tag?: string; city?: string; source?: string; consent?: string; page?: string; nuevo?: string; orden?: string; dir?: string };
+type SP = {
+  q?: string; tag?: string; mios?: string; city?: string; source?: string; consent?: string; webinar?: string; asistencia?: string;
+  page?: string; nuevo?: string; orden?: string; dir?: string;
+};
 
 const SORT_KEYS = ["nombre", "ciudad", "permiso", "actualizado", "alta"] as const;
 const TEXT_KEYS = ["nombre", "ciudad"] as const;
@@ -49,6 +54,21 @@ export default async function ContactsPage({ searchParams }: { searchParams: Pro
   if (sp.tag) where.push(exists(db.select({ x: sql`1` }).from(contactTags).where(and(eq(contactTags.contactId, contacts.id), eq(contactTags.tag, sp.tag as (typeof contactTagEnum.enumValues)[number])))));
   if (sp.consent === "yes") where.push(eq(contactConsents.optIn, true));
   if (sp.consent === "no") where.push(or(isNull(contactConsents.optIn), eq(contactConsents.optIn, false))!);
+  if (sp.webinar) {
+    const asistencia = sp.asistencia === "asistio" || sp.asistencia === "no-asistio" ? sp.asistencia : undefined;
+    where.push(contactEventFilter(sp.webinar, asistencia));
+  }
+  // "Mis contactos": de los que soy dueño, más los de las cuentas (clínicas) donde soy responsable.
+  const me = access.user.id;
+  const mine = or(eq(contacts.ownerId, me), exists(db.select({ x: sql`1` }).from(accountContacts)
+    .innerJoin(accounts, eq(accounts.id, accountContacts.accountId))
+    .where(and(eq(accountContacts.contactId, contacts.id), eq(accounts.ownerId, me)))))!;
+  if (sp.mios === "1") where.push(mine);
+  const moreActive = [sp.city, sp.source, sp.consent, sp.webinar, sp.asistencia].filter(Boolean).length;
+  const [webinars, [{ myContacts }]] = await Promise.all([
+    listContactEvents(db),
+    db.select({ myContacts: sql<number>`count(*)::int` }).from(contacts).where(mine),
+  ]);
 
   // Orden por columna (?orden=&dir=). Los vacíos (sin ciudad) siempre al final.
   const sort = resolveSort(sp, { keys: SORT_KEYS, def: "actualizado", textKeys: TEXT_KEYS });
@@ -165,17 +185,50 @@ export default async function ContactsPage({ searchParams }: { searchParams: Pro
         ))}
       </div>
 
-      <form className="flex flex-wrap items-center gap-2">
-        <input name="q" defaultValue={sp.q} placeholder="Nombre o correo" aria-label="Buscar contacto" className={cn(inputCls, "w-56 rounded-full py-1.5")} />
-        <Select name="tag" defaultValue={sp.tag} placeholder="Todas las etiquetas" className="w-auto rounded-full py-1.5 text-xs" options={Object.entries(CONTACT_TAG)} />
-        <Select name="city" defaultValue={sp.city} placeholder="Todas las ciudades" className="w-auto rounded-full py-1.5 text-xs" options={Object.entries(CITY)} />
-        <Select name="source" defaultValue={sp.source} placeholder="Todos los orígenes" className="w-auto rounded-full py-1.5 text-xs" options={Object.entries(CONTACT_SOURCE)} />
-        <Select name="consent" defaultValue={sp.consent} placeholder="Permiso: todos" className="w-auto rounded-full py-1.5 text-xs" options={[["yes", "Con permiso"], ["no", "Sin permiso"]]} />
-        <button className={btn("ghost", "sm")}>Filtrar</button>
-        {sp.orden && <input type="hidden" name="orden" value={sp.orden} />}
-        {sp.dir && <input type="hidden" name="dir" value={sp.dir} />}
-        {(["q", "tag", "city", "source", "consent"] as const).some((k) => sp[k]) && <Link href={hrefWith("/contacts", {}, { orden: sp.orden, dir: sp.dir })} className="text-xs text-muted underline">Limpiar filtros</Link>}
+      {/* A la vista solo lo de todos los días; el resto en "Más filtros", que se abre solo si alguno está en uso. */}
+      <form className="flex flex-col gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <input name="q" defaultValue={sp.q} placeholder="Nombre o correo" aria-label="Buscar contacto" className={cn(inputCls, "w-56 rounded-full py-1.5")} />
+          <Select name="tag" defaultValue={sp.tag} placeholder="Todas las etiquetas" className="w-auto rounded-full py-1.5 text-xs" options={Object.entries(CONTACT_TAG)} />
+          <label className="flex cursor-pointer items-center gap-1.5 rounded-full border border-line bg-white px-3 py-1.5 text-xs font-semibold text-muted has-[:checked]:border-emerald/40 has-[:checked]:bg-mint has-[:checked]:text-emerald"
+            title="Contactos de los que eres dueño y los de las cuentas (clínicas) donde eres responsable">
+            <input type="checkbox" name="mios" value="1" defaultChecked={sp.mios === "1"} className="h-3.5 w-3.5 accent-[#059669]" />
+            Mis contactos{myContacts > 0 ? ` (${myContacts})` : ""}
+          </label>
+          <button className={btn("ghost", "sm")}>Filtrar</button>
+          {sp.orden && <input type="hidden" name="orden" value={sp.orden} />}
+          {sp.dir && <input type="hidden" name="dir" value={sp.dir} />}
+        </div>
+        <details open={moreActive > 0}>
+          <summary className="cursor-pointer select-none text-xs font-semibold text-muted hover:text-ink">
+            Más filtros{moreActive > 0 ? ` · ${moreActive} en uso` : ""}
+          </summary>
+          <div className="mt-2 flex flex-wrap items-center gap-2 rounded-2xl border border-line bg-white p-3">
+            <Select name="city" defaultValue={sp.city} placeholder="Todas las ciudades" className="w-auto rounded-full py-1.5 text-xs" options={Object.entries(CITY)} />
+            <Select name="source" defaultValue={sp.source} placeholder="Todos los orígenes" className="w-auto rounded-full py-1.5 text-xs" options={Object.entries(CONTACT_SOURCE)} />
+            <Select name="consent" defaultValue={sp.consent} placeholder="Permiso: todos" className="w-auto rounded-full py-1.5 text-xs" options={[["yes", "Con permiso"], ["no", "Sin permiso"]]} />
+            {webinars.length > 0 && (
+              <>
+                <Select name="webinar" defaultValue={sp.webinar} placeholder="Todos los webinars" className="w-auto max-w-72 rounded-full py-1.5 text-xs"
+                  options={webinars.map((w) => [w.slug, `${w.nombre ?? w.slug}${w.fecha ? ` · ${w.fecha}` : ""} (${w.total})`])} />
+                <Select name="asistencia" defaultValue={sp.asistencia} placeholder="Asistencia: todos" className="w-auto rounded-full py-1.5 text-xs"
+                  options={[["asistio", "Asistió"], ["no-asistio", "No asistió"]]} />
+              </>
+            )}
+          </div>
+        </details>
       </form>
+      <ActiveFilters basePath="/contacts" sp={sp} labels={{
+        q: (v) => `“${v}”`,
+        tag: (v) => CONTACT_TAG[v as keyof typeof CONTACT_TAG] ?? v,
+        mios: () => "Mis contactos",
+        city: (v) => CITY[v as keyof typeof CITY] ?? v,
+        source: (v) => CONTACT_SOURCE[v as keyof typeof CONTACT_SOURCE] ?? v,
+        consent: (v) => (v === "yes" ? "Con permiso" : "Sin permiso"),
+        webinar: (v) => webinars.find((w) => w.slug === v)?.nombre ?? v,
+        asistencia: (v) => (v === "asistio" ? "Asistió" : "No asistió"),
+      }} />
+      <p className="-mt-3 text-xs text-muted">{total} {total === 1 ? "contacto" : "contactos"}</p>
 
       <Card>
         <div className="hidden grid-cols-[minmax(0,2fr)_minmax(0,1fr)_minmax(0,2fr)_minmax(0,1fr)_auto] gap-3 border-b border-line px-5 py-2.5 md:grid">

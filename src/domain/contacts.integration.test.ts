@@ -65,6 +65,31 @@ describe.runIf(enabled)("contactos propios e importación de Event Ops", () => {
     expect(eli).toMatchObject({ source: "sheet_import", city: "mty", cityName: "Monterrey", jobTitle: "Otro" });
   });
 
+  it("filtra por webinar y asistencia (details.eventos)", async () => {
+    const { db } = await import("@/db");
+    const { contacts } = await import("@/db/schema");
+    const { and, eq, like } = await import("drizzle-orm");
+    const { contactEventFilter, listContactEvents } = await import("./contacts");
+    const t = Date.now();
+    const slug = `webinar-prueba-${t}`;
+    const ev = (asistencia: string) => ({ eventos: { [slug]: { nombre: "Webinar de prueba", fecha: "2026-12-10", asistencia } } });
+    await db.insert(contacts).values([
+      { name: "Fue", email: `fue${t}@example.com`, details: ev("asistio") },
+      { name: "No fue", email: `nofue${t}@example.com`, details: ev("no-asistio") },
+      { name: "Otro", email: `otro${t}@example.com`, details: { eventos: "no es objeto" } }, // no debe romper el listado
+    ]);
+    const mine = like(contacts.email, `%${t}@example.com`);
+
+    const w = (await listContactEvents(db)).find((x) => x.slug === slug);
+    expect(w).toMatchObject({ nombre: "Webinar de prueba", fecha: "2026-12-10", total: 2 });
+    const names = async (asistencia?: "asistio" | "no-asistio") =>
+      (await db.select({ name: contacts.name }).from(contacts).where(and(mine, contactEventFilter(slug, asistencia)))).map((r) => r.name).sort();
+    expect(await names()).toEqual(["Fue", "No fue"]);
+    expect(await names("asistio")).toEqual(["Fue"]);
+    expect(await names("no-asistio")).toEqual(["No fue"]);
+    expect((await db.select().from(contacts).where(eq(contacts.email, `otro${t}@example.com`))).length).toBe(1);
+  });
+
   it("importa solo-teléfono, deduplica por teléfono y no pisa estado ni prioridad al reimportar", async () => {
     const { db } = await import("@/db");
     const { contactConsents, contacts } = await import("@/db/schema");

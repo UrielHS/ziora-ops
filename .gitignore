@@ -7,3 +7,6 @@ out
 next-env.d.ts
 cloud-sql-proxy*
 dev/.pglite*
+
+# Listas de contactos (datos personales): se usan desde una ruta local, nunca se suben.
+*.csv
