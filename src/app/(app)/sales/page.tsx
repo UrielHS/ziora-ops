@@ -3,7 +3,8 @@ import { asc, desc } from "drizzle-orm";
 import { AlarmClock, Building2, FileSignature, TrendingUp } from "lucide-react";
 import { moveDeal } from "@/actions/sales";
 import { AccountFormButton, DealFormButton } from "@/components/sales";
-import { Avatar, Badge, Card, Empty, Kpi, PageHeader, PanelHeader } from "@/components/ui";
+import { ActiveFilters, hrefWith, Segmented } from "@/components/filters";
+import { Avatar, Badge, btn, Card, cn, Empty, inputCls, Kpi, PageHeader, PanelHeader, Select } from "@/components/ui";
 import { Kanban } from "@/components/ui/kanban";
 import { db } from "@/db";
 import { listUsers } from "@/db/queries";
@@ -20,18 +21,38 @@ const STAGE_ACCENT: Record<string, string> = {
   prospect: "bg-faint", meeting: "bg-[#1D5FA8]", proposal: "bg-[#6B4FA8]", negotiation: "bg-[#D99A2B]", won: "bg-emerald", lost: "bg-danger",
 };
 
-export default async function SalesPage({ searchParams }: { searchParams: Promise<{ nueva?: string; cuenta?: string }> }) {
+type SP = { nueva?: string; cuenta?: string; resp?: string; q?: string; ciudad?: string };
+
+export default async function SalesPage({ searchParams }: { searchParams: Promise<SP> }) {
   const sp = await searchParams;
   const access = await requirePagePermission("sales.view");
   const canEdit = can(access, "sales.manage");
   const today = todayISO();
-  const [users, accs, ds, cs] = await Promise.all([
+  const [users, allAccs, allDs, allCs] = await Promise.all([
     listUsers(),
     db.select().from(accounts).orderBy(asc(accounts.name)),
     db.select().from(deals).orderBy(desc(deals.updatedAt)),
     db.select().from(contracts),
   ]);
-  const accName = (id: string) => accs.find((a) => a.id === id)?.name ?? "—";
+  const accName = (id: string) => allAccs.find((a) => a.id === id)?.name ?? "—";
+
+  // Responsable: quien tiene cuentas u oportunidades a su nombre entra viendo solo las suyas.
+  const me = access.user.id;
+  const ownsSomething = (uid: string) => allAccs.some((a) => a.ownerId === uid) || allDs.some((d) => d.ownerId === uid);
+  const resp = sp.resp ?? (ownsSomething(me) ? "mias" : "todas");
+  const ownerId = resp === "mias" ? me : resp === "todas" ? null : resp;
+  const q = sp.q?.trim().toLowerCase();
+  const accOk = (a: (typeof allAccs)[number]) =>
+    (!ownerId || a.ownerId === ownerId || allDs.some((d) => d.accountId === a.id && d.ownerId === ownerId)) &&
+    (!q || a.name.toLowerCase().includes(q)) && (!sp.ciudad || a.city === sp.ciudad);
+  const accs = allAccs.filter(accOk);
+  const accIds = new Set(accs.map((a) => a.id));
+  const ds = allDs.filter((d) => accIds.has(d.accountId) && (!ownerId || d.ownerId === ownerId || allAccs.find((a) => a.id === d.accountId)?.ownerId === ownerId));
+  const cs = allCs.filter((c) => accIds.has(c.accountId));
+  const filtered = accs.length !== allAccs.length;
+  const owners = users.filter((u) => u.id !== me && ownsSomething(u.id));
+  const cities = [...new Set(allAccs.map((a) => a.city).filter((c): c is string => !!c))].sort((a, b) => a.localeCompare(b, "es"));
+  const base = { resp, q: sp.q, ciudad: sp.ciudad };
   const userName = (id: string | null) => users.find((u) => u.id === id)?.name;
   const alerts = contractAlerts(cs, today);
   const stale = staleDeals(ds, new Date());
@@ -48,9 +69,29 @@ export default async function SalesPage({ searchParams }: { searchParams: Promis
         subtitle="Clínicas, universidades e instituciones: pipeline, contratos y renovaciones."
         actions={canEdit && <>
           <AccountFormButton users={users} triggerClass="inline-flex items-center rounded-full border border-line bg-white px-4 py-2 text-sm font-semibold text-muted hover:text-ink" defaultOpen={sp.cuenta === "1"} />
-          <DealFormButton accounts={accs} users={users} defaultOpen={sp.nueva === "1"} />
+          <DealFormButton accounts={allAccs} users={users} defaultOpen={sp.nueva === "1"} />
         </>}
       />
+
+      <div className="flex flex-wrap items-center gap-2">
+        <Segmented current={resp} options={[
+          { value: "mias", label: `Mías (${allAccs.filter((a) => a.ownerId === me).length})`, href: hrefWith("/sales", base, { resp: "mias" }) },
+          { value: "todas", label: "Todas", href: hrefWith("/sales", base, { resp: "todas" }) },
+          ...owners.map((u) => ({ value: u.id, label: u.name.split(" ")[0], href: hrefWith("/sales", base, { resp: u.id }) })),
+        ]} />
+        <form className="flex flex-wrap items-center gap-2">
+          <input type="hidden" name="resp" value={resp} />
+          <input name="q" defaultValue={sp.q} placeholder="Buscar cuenta" className={cn(inputCls, "w-48 rounded-full py-1.5")} />
+          {cities.length > 1 && <Select name="ciudad" defaultValue={sp.ciudad} placeholder="Todas las ciudades" className="w-auto rounded-full py-1.5 text-xs" options={cities.map((c) => [c, c])} />}
+          <button className={btn("ghost", "sm")}>Buscar</button>
+        </form>
+        <ActiveFilters basePath="/sales" sp={base} keep={{ resp: "todas" }} labels={{
+          resp: (v) => `Responsable: ${v === "mias" ? "yo" : users.find((u) => u.id === v)?.name ?? "—"}`,
+          q: (v) => `“${v}”`,
+          ciudad: (v) => v,
+        }} />
+      </div>
+      {filtered && <p className="-mt-3 text-xs text-muted">Mostrando {accs.length} de {allAccs.length} cuentas. Los indicadores de abajo son solo de esta selección.</p>}
 
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         <Kpi label="Pipeline ponderado" value={money(weightedPipeline(ds))} note="Mensual, según probabilidad por etapa" icon={TrendingUp} />
@@ -133,7 +174,7 @@ export default async function SalesPage({ searchParams }: { searchParams: Promis
                   <td className="px-5 text-right font-semibold">{money(live.filter((c) => c.accountId === a.id).reduce((s, c) => s + monthlyValue(c.amountMxn, c.billingPeriod), 0))}</td>
                 </tr>
               ))}
-              {accs.length === 0 && <tr><td colSpan={6} className="px-5 py-6 text-center text-muted">Todavía no hay cuentas.</td></tr>}
+              {accs.length === 0 && <tr><td colSpan={6} className="px-5 py-6 text-center text-muted">{filtered ? "Ninguna cuenta con estos filtros." : "Todavía no hay cuentas."}</td></tr>}
             </tbody>
           </table>
         </div>

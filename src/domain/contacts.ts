@@ -120,6 +120,25 @@ export async function importFromEventOps(db: Db, eventOpsIds: string[]) {
   return { created, completed, skipped: eventOpsIds.length - rows.length };
 }
 
+/**
+ * Webinars y eventos a los que se registraron los contactos. Los guarda la importación de leads de Luma
+ * (dev/import-webinar-leads.ts) en details.eventos, con el slug del evento como llave.
+ */
+export async function listContactEvents(db: Db) {
+  const rows = await db.execute<{ slug: string; nombre: string | null; fecha: string | null; total: number }>(sql`
+    select e.key as slug, max(e.value->>'nombre') as nombre, max(e.value->>'fecha') as fecha, count(*)::int as total
+    from ${contacts} c, jsonb_each(case when jsonb_typeof(c.details->'eventos') = 'object' then c.details->'eventos' else '{}'::jsonb end) e
+    group by e.key
+    order by max(e.value->>'fecha') desc nulls last, e.key`);
+  return [...rows];
+}
+
+/** Condición para filtrar contactos registrados a un evento; con asistencia, solo los que asistieron o no. */
+export function contactEventFilter(slug: string, asistencia?: "asistio" | "no-asistio") {
+  const ev = sql`${contacts.details}->'eventos'->${slug}`;
+  return asistencia ? sql`${ev}->>'asistencia' = ${asistencia}` : sql`${ev} is not null`;
+}
+
 export async function optOut(db: Db, contactId: string, channel = "email") {
   await db
     .insert(contactConsents)
