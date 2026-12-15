@@ -4,7 +4,7 @@
  */
 import { sql } from "drizzle-orm";
 import {
-  boolean, date, index, integer, jsonb, pgSchema, primaryKey, serial, text, timestamp, uniqueIndex, uuid,
+  type AnyPgColumn, boolean, date, index, integer, jsonb, pgSchema, primaryKey, serial, text, timestamp, uniqueIndex, uuid,
 } from "drizzle-orm/pg-core";
 import { events, users } from "./shared";
 
@@ -17,6 +17,7 @@ export const cityEnum = ops.enum("city", ["cdmx", "nyc", "gdl", "mty", "other", 
 export const contactSourceEnum = ops.enum("contact_source", [
   "manual", "demo_form", "ziora_app", "sheet_import", "csv_import", "event_ops",
   "facebook_group", "instagram", "linkedin", "referral",
+  "whatsapp_group", "telegram_group", "landing_comunidad", "tiktok",
 ]);
 export const contactTagEnum = ops.enum("contact_tag", [
   "psychologist", "lead", "clinic", "ziora_user",
@@ -26,6 +27,18 @@ export const contactTagEnum = ops.enum("contact_tag", [
 export type CityValue = (typeof cityEnum.enumValues)[number];
 export type ContactSource = (typeof contactSourceEnum.enumValues)[number];
 export type ContactTag = (typeof contactTagEnum.enumValues)[number];
+
+/** Embudo de leads (CRM). Orden: nuevo < contactado < respondio < demo_agendada < en_trial < pago; perdido es terminal. */
+export const leadStatusEnum = ops.enum("lead_status", ["nuevo", "contactado", "respondio", "demo_agendada", "en_trial", "pago", "perdido"]);
+export type LeadStatus = (typeof leadStatusEnum.enumValues)[number];
+
+export const socialPlatformEnum = ops.enum("social_platform", ["instagram", "facebook", "tiktok", "linkedin"]);
+// Leads de redes sociales (Instagram/TikTok): ver domain/social-leads.ts
+export const socialLeadTypeEnum = ops.enum("social_lead_type", ["psicologo", "influencer"]);
+export const socialTierEnum = ops.enum("social_tier", ["micro", "nano", "por_confirmar_pais"]);
+export const influencerStageEnum = ops.enum("influencer_stage", ["opinion_recibida", "quiere_promover", "acuerdo_cerrado", "no_promueve"]);
+export const socialLinkKindEnum = ops.enum("social_link_kind", ["invitacion", "promocion"]);
+export const influencerDealKindEnum = ops.enum("influencer_deal_kind", ["comision", "pago_contenido", "otro"]);
 
 export const contacts = ops.table(
   "contacts",
@@ -50,13 +63,49 @@ export const contacts = ops.table(
     // Columnas de la importación que no tienen campo propio (se guardan tal cual vienen en la hoja).
     details: jsonb("details").$type<Record<string, unknown>>().notNull().default(sql`'{}'::jsonb`),
     eventOpsContactId: uuid("event_ops_contact_id"), // de qué contacto de Event Ops se copió, si aplica
+    // --- Lead (CRM). Null en lead_status = el contacto no es un lead que se esté trabajando.
+    phoneE164: text("phone_e164"), // solo dígitos, p. ej. 525512345678; único cuando no es null
+    leadStatus: leadStatusEnum("lead_status"),
+    lostReason: text("lost_reason"),
+    statusChangedAt: timestamp("status_changed_at", { withTimezone: true }),
+    ownerId: uuid("owner_id").references(() => users.id, { onDelete: "set null" }),
+    nextAction: text("next_action"),
+    nextActionOn: date("next_action_on"),
+    lastContactAt: timestamp("last_contact_at", { withTimezone: true }),
+    priority: integer("priority"), // 1 alta (P1) · 2 media (P2) · 3 baja (P3-P5 de la hoja)
+    segment: text("segment"), // segmento de la hoja de leads, tal cual (HOT, WARM-A, COLD-Virtual…)
+    // Marcados a mano desde la ficha: el dato se conserva pero nadie (ni la cadencia) lo vuelve a usar.
+    emailInvalidAt: timestamp("email_invalid_at", { withTimezone: true }),
+    phoneInvalidAt: timestamp("phone_invalid_at", { withTimezone: true }),
+    // --- Atribución de comunidades (Fase 1)
+    utm: jsonb("utm").$type<Record<string, string>>().notNull().default(sql`'{}'::jsonb`),
+    communityId: uuid("community_id").references(() => communities.id, { onDelete: "set null" }),
+    communityPostId: uuid("community_post_id").references(() => communityPosts.id, { onDelete: "set null" }),
+    registeredById: uuid("registered_by_id").references(() => users.id, { onDelete: "set null" }), // quién registró al interesado
+    leadRegisteredAt: timestamp("lead_registered_at", { withTimezone: true }),
+    // --- Leads de redes sociales: se identifican por (plataforma, usuario normalizado)
+    socialPlatform: socialPlatformEnum("social_platform"),
+    socialHandle: text("social_handle"), // minúsculas, sin @ (ver normalizeHandle)
+    socialProfileUrl: text("social_profile_url"),
+    socialFollowers: text("social_followers"),
+    socialTier: socialTierEnum("social_tier"),
+    socialLeadType: socialLeadTypeEnum("social_lead_type"),
+    influencerStage: influencerStageEnum("influencer_stage"),
+    influencerOpinion: text("influencer_opinion"),
+    appUserUid: text("app_user_uid").references((): AnyPgColumn => appUsers.uid, { onDelete: "set null" }),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow().$onUpdate(() => new Date()),
   },
   (t) => [
     uniqueIndex("contacts_email_unique").on(t.email),
+    uniqueIndex("contacts_social_unique").on(t.socialPlatform, t.socialHandle).where(sql`${t.socialHandle} is not null`),
+    uniqueIndex("contacts_app_user_uid_unique").on(t.appUserUid).where(sql`${t.appUserUid} is not null`),
     uniqueIndex("contacts_event_ops_unique").on(t.eventOpsContactId),
+    uniqueIndex("contacts_phone_e164_unique").on(t.phoneE164).where(sql`${t.phoneE164} is not null`),
     index("contacts_name_idx").on(t.name),
+    index("contacts_lead_status_idx").on(t.leadStatus),
+    index("contacts_owner_idx").on(t.ownerId),
+    index("contacts_next_action_idx").on(t.nextActionOn),
   ],
 );
 
@@ -306,6 +355,90 @@ export const contactConsents = ops.table(
   },
   (t) => [primaryKey({ columns: [t.contactId, t.channel] })],
 );
+
+export const activityTypeEnum = ops.enum("activity_type", ["nota", "whatsapp", "correo", "llamada", "reunion", "cambio_estado", "demo", "campana", "secuencia", "sistema"]);
+export const activityDirectionEnum = ops.enum("activity_direction", ["saliente", "entrante", "ninguna"]);
+export type ActivityType = (typeof activityTypeEnum.enumValues)[number];
+
+/** Timeline del contacto: cada toque, respuesta, cambio de estado o evento del sistema. Solo se agrega, no se edita. */
+export const contactActivities = ops.table(
+  "contact_activities",
+  {
+    id: id(),
+    contactId: uuid("contact_id").notNull().references(() => contacts.id, { onDelete: "cascade" }),
+    type: activityTypeEnum("type").notNull(),
+    direction: activityDirectionEnum("direction").notNull().default("ninguna"),
+    actorId: uuid("actor_id").references(() => users.id, { onDelete: "set null" }),
+    actorLabel: text("actor_label").notNull(), // nombre de la persona, "sistema" o "token:<nombre>"
+    occurredAt: timestamp("occurred_at", { withTimezone: true }).notNull().defaultNow(),
+    summary: text("summary").notNull(),
+    meta: jsonb("meta").$type<Record<string, unknown>>().notNull().default(sql`'{}'::jsonb`),
+  },
+  (t) => [index("contact_activities_contact_idx").on(t.contactId, t.occurredAt)],
+);
+
+// ---------- CRM: cadencia (secuencias de toques) ----------
+// Solo tablas nuevas: no toca contacts ni datos existentes. Nada se enrola solo; el job únicamente actúa sobre sequence_enrollments.
+export const sequenceChannelEnum = ops.enum("sequence_channel", ["email", "whatsapp"]);
+export const enrollmentStatusEnum = ops.enum("enrollment_status", ["activa", "terminada", "detenida"]);
+export type SequenceChannel = (typeof sequenceChannelEnum.enumValues)[number];
+export type EnrollmentStatus = (typeof enrollmentStatusEnum.enumValues)[number];
+
+export const sequences = ops.table(
+  "sequences",
+  {
+    id: id(),
+    name: text("name").notNull(),
+    active: boolean("active").notNull().default(true),
+    stopOnReply: boolean("stop_on_reply").notNull().default(true),
+    maxTouches: integer("max_touches").notNull().default(4),
+    createdBy: uuid("created_by").references(() => users.id, { onDelete: "set null" }),
+    ...timestamps(),
+  },
+  (t) => [uniqueIndex("sequences_name_unique").on(t.name)],
+);
+
+export const sequenceSteps = ops.table(
+  "sequence_steps",
+  {
+    id: id(),
+    sequenceId: uuid("sequence_id").notNull().references(() => sequences.id, { onDelete: "cascade" }),
+    position: integer("position").notNull(),
+    dayOffset: integer("day_offset").notNull(), // días después de enrolar (0, 3, 7, 14)
+    channel: sequenceChannelEnum("channel").notNull(),
+    emailTemplateId: uuid("email_template_id").references(() => emailTemplates.id, { onDelete: "set null" }),
+    whatsappText: text("whatsapp_text"), // mismas variables {{nombre}} que las plantillas; texto plano
+  },
+  (t) => [uniqueIndex("sequence_steps_position_unique").on(t.sequenceId, t.position)],
+);
+
+export const sequenceEnrollments = ops.table(
+  "sequence_enrollments",
+  {
+    id: id(),
+    contactId: uuid("contact_id").notNull().references(() => contacts.id, { onDelete: "cascade" }),
+    sequenceId: uuid("sequence_id").notNull().references(() => sequences.id, { onDelete: "cascade" }),
+    currentStep: integer("current_step").notNull().default(1), // posición del próximo paso a ejecutar
+    nextRunAt: timestamp("next_run_at", { withTimezone: true }),
+    status: enrollmentStatusEnum("status").notNull().default("activa"),
+    stopReason: text("stop_reason"), // respondio · perdido · baja · tope · manual · completada · sin_canal
+    touches: integer("touches").notNull().default(0), // pasos ejecutados (correo enviado o WhatsApp marcado); los omitidos no cuentan
+    // Toque de WhatsApp pendiente: el job no envía WhatsApp, lo deja listo para que el dueño lo mande desde Hoy.
+    pendingStepId: uuid("pending_step_id").references(() => sequenceSteps.id, { onDelete: "set null" }),
+    pendingText: text("pending_text"),
+    pendingSince: timestamp("pending_since", { withTimezone: true }),
+    enrolledBy: uuid("enrolled_by").references(() => users.id, { onDelete: "set null" }),
+    enrolledAt: timestamp("enrolled_at", { withTimezone: true }).notNull().defaultNow(),
+    ...timestamps(),
+  },
+  (t) => [
+    uniqueIndex("enrollments_active_unique").on(t.contactId, t.sequenceId).where(sql`${t.status} = 'activa'`),
+    index("enrollments_due_idx").on(t.status, t.nextRunAt),
+  ],
+);
+export type Sequence = typeof sequences.$inferSelect;
+export type SequenceStep = typeof sequenceSteps.$inferSelect;
+export type SequenceEnrollment = typeof sequenceEnrollments.$inferSelect;
 
 // ---------- marketing: calendario de contenido (plan GTM 90 días) ----------
 export const contentPieces = ops.table(
@@ -558,7 +691,7 @@ export const appUsers = ops.table(
     sessionsLast30d: integer("sessions_last_30d").notNull().default(0),
     trialEndsAt: timestamp("trial_ends_at", { withTimezone: true }),
     // Suscripción real (Stripe, vía la app). mrrCents null = la app no lo mandó y se usa plan × precio.
-    billingPeriod: text("billing_period"), // monthly | annual
+    billingPeriod: text("billing_period"), // monthly | semiannual | annual
     mrrCents: integer("mrr_cents"),
     currency: text("currency"), // ISO 4217 en minúsculas: mxn, usd…
     currentPeriodEnd: timestamp("current_period_end", { withTimezone: true }),
@@ -567,11 +700,22 @@ export const appUsers = ops.table(
     firstSyncedAt: timestamp("first_synced_at", { withTimezone: true }).notNull().defaultNow(),
     syncedAt: timestamp("synced_at", { withTimezone: true }).notNull().defaultNow(),
     removedAt: timestamp("removed_at", { withTimezone: true }), // ya no viene en el snapshot (cuenta borrada)
+    referredByCode: text("referred_by_code"), // código de referido con el que se registró (lo manda la app)
     // Cuenta de prueba o interna (la marca el equipo en Usuarios de Ziora): no se muestra ni cuenta en métricas,
     // MRR ni seguimientos. La sincronización nunca la cambia.
     isTest: boolean("is_test").notNull().default(false),
+    // Atribución y actividad (snapshot v2 de la app)
+    attribution: jsonb("attribution").$type<Record<string, string>>().notNull().default(sql`'{}'::jsonb`),
+    trialKind: text("trial_kind"), // 'community' o null
+    communityId: uuid("community_id").references(() => communities.id, { onDelete: "set null" }),
+    communityPostId: uuid("community_post_id").references(() => communityPosts.id, { onDelete: "set null" }),
+    hasPaidInvoice: boolean("has_paid_invoice"), // null = la app no lo mandó
+    feedbackCount: integer("feedback_count").notNull().default(0),
+    sessionsTotal: integer("sessions_total").notNull().default(0),
+    notesTotal: integer("notes_total").notNull().default(0),
+    socialLinkId: uuid("social_link_id").references((): AnyPgColumn => socialLinks.id, { onDelete: "set null" }),
   },
-  (t) => [index("app_users_plan_idx").on(t.plan), uniqueIndex("app_users_email_unique").on(t.email)],
+  (t) => [index("app_users_social_link_idx").on(t.socialLinkId), index("app_users_plan_idx").on(t.plan), uniqueIndex("app_users_email_unique").on(t.email), index("app_users_referred_by_code_idx").on(t.referredByCode)],
 );
 
 // Foto diaria agregada por plan para ver tendencias (sin datos por persona).
@@ -634,7 +778,6 @@ export const followups = ops.table(
 // ---------- marketing: redes sociales y campañas pagadas ----------
 // Se llenan con /api/jobs/sync-social (API de Meta) o con importación CSV (TikTok, LinkedIn,
 // agregadores como Windsor.ai o Supermetrics). Montos en centavos de MXN para no perder precisión.
-export const socialPlatformEnum = ops.enum("social_platform", ["instagram", "facebook", "tiktok", "linkedin"]);
 
 export const socialAccounts = ops.table(
   "social_accounts",
@@ -720,3 +863,149 @@ export const adDaily = ops.table(
   },
   (t) => [primaryKey({ columns: [t.campaignId, t.day] })],
 );
+
+// ---------- vendedores: ligas personales (referido, calendario, código de descuento) ----------
+export const sellerProfiles = ops.table("seller_profiles", {
+  userId: uuid("user_id").primaryKey().references(() => users.id, { onDelete: "cascade" }),
+  referralUrl: text("referral_url"), // https://ziora-copilot.com/r/<código>
+  bookingUrl: text("booking_url"), // liga de reservas de Google Calendar
+  discountCode: text("discount_code"), // código de Stripe que crea Chris
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow().$onUpdate(() => new Date()),
+});
+export type SellerProfile = typeof sellerProfiles.$inferSelect;
+
+// ---------- comunidades (Fase 1): grupos, membresías, campañas, mensajes base y posts ----------
+export const communityPlatformEnum = ops.enum("community_platform", [
+  "facebook", "whatsapp", "telegram", "linkedin", "reddit", "discord", "asociacion", "otro",
+]);
+export const communityPromoPolicyEnum = ops.enum("community_promo_policy", ["desconocido", "si", "no", "permiso_admin", "dias_especificos"]);
+export const communityStatusEnum = ops.enum("community_status", ["por_revisar", "aprobada", "activa", "pausada", "sin_promocion", "descartada"]);
+export const communityKindEnum = ops.enum("community_kind", ["grupo", "alianza"]);
+export const membershipStatusEnum = ops.enum("membership_status", ["por_solicitar", "solicitud_enviada", "unida", "rechazada", "nos_sacaron", "salio"]);
+export const baseMessageStatusEnum = ops.enum("base_message_status", ["borrador", "aprobado", "retirado"]);
+export const communityPostStatusEnum = ops.enum("community_post_status", ["planeado", "publicado", "omitido", "espera_admin", "borrado_admin"]);
+
+export const communities = ops.table(
+  "communities",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    name: text("name").notNull(),
+    platform: communityPlatformEnum("platform").notNull(),
+    url: text("url").notNull(),
+    country: text("country"),
+    cityRegion: text("city_region"),
+    topic: text("topic"),
+    sizeApprox: text("size_approx"),
+    accessType: text("access_type"),
+    promoPolicy: communityPromoPolicyEnum("promo_policy").notNull().default("desconocido"),
+    rulesText: text("rules_text"),
+    activity: text("activity"),
+    phase: integer("phase"),
+    priority: text("priority"), // A | B | C
+    slug: text("slug").notNull(),
+    kind: communityKindEnum("kind").notNull().default("grupo"),
+    status: communityStatusEnum("status").notNull().default("por_revisar"),
+    discardReason: text("discard_reason"),
+    origin: text("origin"), // tavily_2026_11 | recomendada | manual
+    recommendedBy: text("recommended_by"),
+    notes: text("notes"),
+    sourceUrl: text("source_url"),
+    reviewedBy: uuid("reviewed_by").references(() => users.id, { onDelete: "set null" }),
+    reviewedAt: timestamp("reviewed_at", { withTimezone: true }),
+    score: integer("score").notNull().default(0),
+    ...timestamps(),
+  },
+  (t) => [uniqueIndex("communities_url_unique").on(t.url), uniqueIndex("communities_slug_unique").on(t.slug), index("communities_status_idx").on(t.status)],
+);
+
+export const communityMemberships = ops.table(
+  "community_memberships",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    communityId: uuid("community_id").notNull().references(() => communities.id, { onDelete: "cascade" }),
+    userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+    status: membershipStatusEnum("status").notNull().default("por_solicitar"),
+    requestedAt: timestamp("requested_at", { withTimezone: true }),
+    joinedAt: timestamp("joined_at", { withTimezone: true }),
+    leftAt: timestamp("left_at", { withTimezone: true }),
+    ...timestamps(),
+  },
+  (t) => [uniqueIndex("community_memberships_unique").on(t.communityId, t.userId)],
+);
+
+export const communityCampaigns = ops.table("community_campaigns", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  slug: text("slug").notNull().unique(),
+  name: text("name").notNull(),
+  startsOn: date("starts_on"),
+  endsOn: date("ends_on"),
+  trialDays: integer("trial_days").notNull().default(30),
+  paidGoal: integer("paid_goal").notNull().default(10),
+  seatLimit: integer("seat_limit"),
+  active: boolean("active").notNull().default(true),
+});
+
+export const baseMessages = ops.table("base_messages", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  key: text("key").notNull().unique(), // M0, M1…
+  angle: text("angle"),
+  body: text("body").notNull(),
+  isPost: boolean("is_post").notNull().default(true),
+  status: baseMessageStatusEnum("status").notNull().default("borrador"),
+  approvedBy: uuid("approved_by").references(() => users.id, { onDelete: "set null" }),
+  approvedAt: timestamp("approved_at", { withTimezone: true }),
+  version: integer("version").notNull().default(1),
+});
+
+export const communityPosts = ops.table(
+  "community_posts",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    code: text("code").notNull(), // código corto de la liga /c/<código>
+    campaignId: uuid("campaign_id").references(() => communityCampaigns.id, { onDelete: "set null" }),
+    communityId: uuid("community_id").notNull().references(() => communities.id, { onDelete: "cascade" }),
+    publisherId: uuid("publisher_id").references(() => users.id, { onDelete: "set null" }),
+    baseMessageId: uuid("base_message_id").references(() => baseMessages.id, { onDelete: "set null" }),
+    aiDraft: text("ai_draft"),
+    finalText: text("final_text"),
+    scheduledOn: date("scheduled_on"),
+    status: communityPostStatusEnum("status").notNull().default("planeado"),
+    publishedAt: timestamp("published_at", { withTimezone: true }),
+    postUrl: text("post_url"),
+    skipReason: text("skip_reason"),
+    clicks: integer("clicks").notNull().default(0),
+    passedFilter: boolean("passed_filter"),
+    ...timestamps(),
+  },
+  (t) => [uniqueIndex("community_posts_code_unique").on(t.code), index("community_posts_community_published_idx").on(t.communityId, t.publishedAt)],
+);
+// ---------- leads de redes: ligas personales y acuerdos con influencers ----------
+export const socialLinks = ops.table(
+  "social_links",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    code: text("code").notNull(), // código corto de la liga /c/<código>
+    kind: socialLinkKindEnum("kind").notNull(),
+    contactId: uuid("contact_id").notNull().references(() => contacts.id, { onDelete: "cascade" }),
+    clicks: integer("clicks").notNull().default(0),
+    createdBy: uuid("created_by").references(() => users.id, { onDelete: "set null" }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [uniqueIndex("social_links_code_unique").on(t.code), uniqueIndex("social_links_contact_kind_unique").on(t.contactId, t.kind)],
+);
+
+export const influencerDeals = ops.table("influencer_deals", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  contactId: uuid("contact_id").notNull().unique().references(() => contacts.id, { onDelete: "cascade" }),
+  kind: influencerDealKindEnum("kind").notNull(),
+  terms: text("terms").notNull(),
+  notes: text("notes"),
+  noUseOverride: boolean("no_use_override").notNull().default(false),
+  closedBy: uuid("closed_by").references(() => users.id, { onDelete: "set null" }),
+  closedOn: date("closed_on").notNull(),
+  ...timestamps(),
+});
+export type SocialLink = typeof socialLinks.$inferSelect;
+export type InfluencerDeal = typeof influencerDeals.$inferSelect;
+export type Community = typeof communities.$inferSelect;
+export type CommunityPost = typeof communityPosts.$inferSelect;

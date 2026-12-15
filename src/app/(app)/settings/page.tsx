@@ -14,14 +14,19 @@ import { ALL_ROLES, can } from "@/lib/permissions";
 import { requireAccess } from "@/lib/session";
 import { DeleteButton } from "@/components/ui/delete-button";
 
+import { SellerProfileForm } from "@/components/sellers";
+import { getSellerProfile, listSellerProfiles, referralCodeFrom } from "@/domain/sellers";
+
 export const dynamic = "force-dynamic";
 
 export default async function SettingsPage() {
-  const [team, epics, roleRows, access] = await Promise.all([
+  const access = await requireAccess();
+  const [team, epics, roleRows, myProfile, allProfiles] = await Promise.all([
     db.select().from(users).orderBy(asc(users.name)),
     listEpics(),
     db.select().from(memberRoles),
-    requireAccess(),
+    getSellerProfile(db, access.user.id),
+    listSellerProfiles(db),
   ]);
   const rolesOf = (userId: string) => roleRows.filter((r) => r.userId === userId).map((r) => r.role);
   const canManageTeam = can(access, "team.manage");
@@ -30,7 +35,7 @@ export default async function SettingsPage() {
   const integrations = [
     { name: "Base de datos compartida", ok: true, detail: "Cloud SQL event-ops-db · schemas public (Event Ops) y ops (Ziora Ops)" },
     { name: "Login con Google", ok: !!process.env.AUTH_GOOGLE_ID, detail: "Mismo cliente OAuth que Event Ops" },
-    { name: "Resend (correo)", ok: !!process.env.RESEND_API_KEY, detail: process.env.MAIL_FROM ?? "Falta MAIL_FROM", hook: `${app}/api/webhooks/resend` },
+    { name: "Correo saliente", ok: !!(process.env.SMTP_HOST || process.env.RESEND_API_KEY), detail: `${process.env.SMTP_HOST ? `SMTP ${process.env.SMTP_HOST}` : process.env.RESEND_API_KEY ? "Resend" : "Falta SMTP_HOST o RESEND_API_KEY"} · ${process.env.MAIL_FROM ?? "Falta MAIL_FROM"}`, hook: process.env.SMTP_HOST ? undefined : `${app}/api/webhooks/resend` },
     { name: "GitHub", ok: !!process.env.GITHUB_TOKEN, detail: process.env.GITHUB_REPOS || "Falta GITHUB_REPOS", hook: `${app}/api/webhooks/github` },
     {
       name: "Demos desde el calendario del CEO",
@@ -50,11 +55,40 @@ export default async function SettingsPage() {
     },
     { name: "Redes y anuncios (Meta)", ok: !!process.env.SOCIAL_TOKEN_KEY, detail: process.env.SOCIAL_TOKEN_KEY ? "Tokens por cuenta en Redes sociales · cada mañana" : "Falta SOCIAL_TOKEN_KEY (docs/REDES-Y-ANUNCIOS.md)", hook: `${app}/api/jobs/sync-social` },
     { name: "Ayuda y sugerencias de la app", ok: !!process.env.ZIORA_APP_BRIDGE_SECRET, detail: "Trigger opsHelpRequest → tickets; firma X-Ops-Signature", hook: `${app}/api/webhooks/ziora-help` },
+    {
+      name: "Cadencia de leads",
+      ok: !!(process.env.JOB_SECRET && (process.env.SMTP_HOST || process.env.RESEND_API_KEY)),
+      detail: process.env.JOB_SECRET ? "Cloud Scheduler cada hora de 8 a 20 (CDMX) · correos por el relay de Workspace (o Resend), WhatsApp queda en Hoy" : "Falta JOB_SECRET (docs/RUNBOOK-CRM-LEADS.md §7)",
+      hook: `${app}/api/jobs/run-sequences`,
+    },
   ];
 
   return (
     <div className="flex flex-col gap-5">
       <PageHeader eyebrow="Ajustes" title="Configuración" subtitle="Guía completa de conexión en docs/SETUP-CONEXION.md" />
+      <Card>
+        <PanelHeader title="Mi perfil de vendedor" subtitle="Tus ligas personales. Aparecen en la ficha de cada lead como «Mis ligas» para copiarlas en un clic." />
+        <SellerProfileForm profile={myProfile} />
+        {canManageTeam && allProfiles.length > 0 && (
+          <div className="border-t border-line px-5 py-4">
+            <p className="label mb-2">Perfiles del equipo</p>
+            <ul className="flex flex-col gap-1 text-sm">
+              {allProfiles.map((p) => {
+                const who = team.find((u) => u.id === p.userId)?.name ?? "—";
+                return (
+                  <li key={p.userId} className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                    <span className="font-semibold">{who}</span>
+                    <span className="text-muted">referido: {referralCodeFrom(p.referralUrl) ?? "sin liga"}</span>
+                    <span className="text-muted">calendario: {p.bookingUrl ? "sí" : "no"}</span>
+                    <span className="text-muted">código: {p.discountCode ?? "—"}</span>
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
+        )}
+      </Card>
+
       <Card>
         <PanelHeader title="Integraciones" />
         <div className="mt-2">

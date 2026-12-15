@@ -9,11 +9,12 @@ Cloud SQL  event-ops-db / base eventops
 └── schema ops      ← dueño: Ziora Ops   (tasks, demo_requests, bugs, pull_requests, campaigns…)
 
 Event Ops  (Cloud Run event-ops)  usuario BD: eventops   → todo public; lee ops (opcional)
-Ziora Ops  (Cloud Run ziora-ops)  usuario BD: ziora_ops  → lee public, escribe contacts/contact_tags, dueño de ops
+Ziora Ops  (Cloud Run ziora-ops)  usuario BD: ziora_ops  → lee public (users, events, contacts), dueño de ops
 ```
 
-Un contacto creado en cualquiera de los dos sistemas aparece en el otro al instante, sin sincronización:
-es la misma fila. Las dos apps usan el mismo login de Google y la misma lista de `users`.
+Los contactos **ya no son compartidos**: Ziora Ops tiene los suyos en `ops.contacts` (con estado de lead, dueño,
+teléfono normalizado y timeline) y copia los de Event Ops cuando alguien lo pide desde Contactos → Importar de Event Ops
+(`event_ops_contact_id` guarda el origen). Las dos apps sí usan el mismo login de Google y la misma lista de `users`.
 
 **Quién corre qué:** los pasos con IAM (1, 4 y 5) requieren permisos de dueño del proyecto, así que
 los corre Chris. El resto lo puede hacer cualquiera que tenga `gcloud` autenticado con acceso al proyecto.
@@ -159,7 +160,15 @@ http://localhost:3001/api/auth/callback/google
 
 Entra quien esté activo en `public.users`. Se da de alta desde Event Ops (Settings → Users).
 
-## 8. Correo masivo con Resend
+## 8. Correo saliente
+
+**Opción usada en prod (10-nov-2026): relay SMTP de Google Workspace**, sin proveedor nuevo. En Cloud Run:
+`SMTP_HOST=smtp-relay.gmail.com`, `SMTP_PORT=587`, `SMTP_USERNAME=<usuario de Workspace>`, secreto `SMTP_PASSWORD`
+(contraseña de aplicación; en Ops es `ziora-ops-smtp-password`, copia de `prod-smtp-password` de ziora-ehr) y `MAIL_FROM`
+con una dirección @ziora-copilot.com. El relay ya está activado en Admin (Apps → Gmail → Enrutamiento → Relay SMTP) y el
+dominio firma DKIM con Google. Lo de abajo (Resend) queda como alternativa si algún día hace falta volumen o webhooks.
+
+### 8.1 Alternativa: correo masivo con Resend
 
 1. Crea la cuenta en resend.com y agrega el dominio **`mail.ziora-copilot.com`** (subdominio). Así,
    si una campaña genera quejas de spam, no se daña la reputación del correo principal del equipo.
@@ -192,11 +201,22 @@ gcloud scheduler jobs create http ziora-ops-sync-github --location $R --project 
   --headers "Authorization=Bearer $(gcloud secrets versions access latest --secret=ziora-ops-job-secret --project $P)"
 ```
 
+## 9b. Cadencia de leads (secuencias)
+
+Los correos de las secuencias salen por Resend (§8) y los lanza un job cada hora dentro de la ventana 08:00–20:00 CDMX.
+Se crea una vez, después del primer deploy con la migración `0014_cadencia` (detalle, semilla y rollback en
+`docs/RUNBOOK-CRM-LEADS.md` §7):
+
+```bash
+gcloud scheduler jobs create http ziora-ops-run-sequences --location $R --project $P   --schedule "0 8-19 * * *" --time-zone "America/Mexico_City" --http-method POST   --uri "$URL/api/jobs/run-sequences"   --headers "Authorization=Bearer $(gcloud secrets versions access latest --secret=ziora-ops-job-secret --project $P)"
+```
+
 ## 10. Demos desde el Google Calendar del CEO
 
 Las demos de ziora-copilot.com/demo se agendan directo en el calendario del CEO. Ziora Ops lee ese calendario
-cada 10 minutos y refleja cada demo en el pipeline: la crea (y crea o completa el contacto compartido con Event Ops,
-con etiquetas `psychologist` y `lead`), la reagenda si cambió la hora y la marca como perdida si se canceló.
+cada 10 minutos y refleja cada demo en el pipeline: la crea (y crea o completa el contacto en `ops.contacts`,
+con etiquetas `psychologist` y `lead`, y pasa el lead a **Demo agendada**), la reagenda si cambió la hora y la marca como
+perdida si se canceló (el lead no retrocede; queda en su historial).
 
 Solo se leen eventos que contengan `DEMO_EVENT_MATCH` (por defecto "Demo") y que tengan un invitado externo.
 El resto de la agenda del CEO no se lee ni se guarda. El permiso pedido es de solo lectura (`calendar.events.readonly`).

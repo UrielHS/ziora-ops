@@ -17,6 +17,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import postgres from "postgres";
 import { parseCsv } from "../src/domain/marketing";
 import { normalizeEmail, toCity } from "../src/domain/contacts";
+import { normalizePhoneE164 } from "../src/domain/phone";
 
 const EVENT = {
   slug: "webinar-riesgos-ia-2026-12-10",
@@ -66,7 +67,7 @@ type Issue = { line: number; email: string; nombre: string; nivel: "error" | "wa
 type Existing = {
   id: string; name: string; email: string | null; phone: string | null; job_title: string | null; city: string | null;
   city_name: string | null; patients_per_week: string | null; approach: string | null; documentation: string | null;
-  ai_usage: string | null; details: Record<string, unknown>; tags: string[];
+  ai_usage: string | null; details: Record<string, unknown>; tags: string[]; phone_e164: string | null;
 };
 const FILL_COLS = ["phone", "job_title", "city", "city_name", "patients_per_week", "approach", "documentation", "ai_usage"] as const;
 type FillCol = (typeof FILL_COLS)[number];
@@ -80,6 +81,12 @@ type Plan = {
   topDetails: Record<string, unknown>; // solo se escriben si la llave no existe
 };
 
+/** phone_e164 es único: si el número ya es de otro contacto se deja vacío (como upsertContact). */
+function e164Free(tx: postgres.TransactionSql, phone: string | null) {
+  const e164 = normalizePhoneE164(phone);
+  return tx`(select ${e164}::text where not exists (select 1 from ops.contacts where phone_e164 = ${e164}::text))`;
+}
+
 async function main() {
   const sql = postgres(process.env.DATABASE_URL!, { max: 1 });
   try {
@@ -89,13 +96,14 @@ async function main() {
 
     const existing = await sql<Existing[]>`
       select c.id, c.name, c.email, c.phone, c.job_title, c.city::text as city, c.city_name, c.patients_per_week, c.approach,
-             c.documentation, c.ai_usage, c.details,
+             c.documentation, c.ai_usage, c.details, c.phone_e164,
              coalesce(array_agg(t.tag::text) filter (where t.tag is not null), '{}') as tags
       from ops.contacts c left join ops.contact_tags t on t.contact_id = c.id
       group by c.id`;
     const byEmail = new Map(existing.filter((e) => e.email).map((e) => [normalizeEmail(e.email!), e]));
     const byPhone = new Map<string, Existing>();
-    for (const e of existing) { const p = toE164(e.phone); if (p && !byPhone.has(p)) byPhone.set(p, e); }
+    // Mismo formato que phone_e164 en la base (solo dígitos, p. ej. 525512345678).
+    for (const e of existing) { const p = e.phone_e164 ?? normalizePhoneE164(e.phone); if (p && !byPhone.has(p)) byPhone.set(p, e); }
 
     const issues: Issue[] = [];
     const plans: Plan[] = [];
@@ -155,7 +163,7 @@ async function main() {
         return;
       }
 
-      const match = byEmail.get(email) ?? (phone ? byPhone.get(phone) : undefined);
+      const match = byEmail.get(email) ?? (normalizePhoneE164(phone) ? byPhone.get(normalizePhoneE164(phone)!) : undefined);
       const plan: Plan = { line, action: match ? "link" : "create", targetKey: match?.id ?? email, existingId: match?.id, values, fill: {}, tags, eventData, topDetails };
       if (match) {
         if (normalizeEmail(match.email ?? "") !== email) {
@@ -202,8 +210,8 @@ async function main() {
         if (!id) {
           const v = p.values;
           const [row] = await tx`
-            insert into ops.contacts (name, email, phone, job_title, city, city_name, patients_per_week, approach, documentation, ai_usage, source, details)
-            values (${v.name}, ${v.email}, ${v.phone}, ${v.job_title}, ${v.city}::ops.city, ${v.city_name}, ${v.patients_per_week},
+            insert into ops.contacts (name, email, phone, phone_e164, lead_status, status_changed_at, job_title, city, city_name, patients_per_week, approach, documentation, ai_usage, source, details)
+            values (${v.name}, ${v.email}, ${v.phone}, ${e164Free(tx, v.phone)}, 'nuevo', now(), ${v.job_title}, ${v.city}::ops.city, ${v.city_name}, ${v.patients_per_week},
                     ${v.approach}, ${v.documentation}, ${v.ai_usage}, 'csv_import',
                     ${tx.json({ fuente: EVENT.slug, ...p.topDetails, eventos: eventJson } as never)})
             returning id`;
@@ -218,6 +226,10 @@ async function main() {
               patients_per_week = coalesce(patients_per_week, ${f.patients_per_week ?? null}),
               approach = coalesce(approach, ${f.approach ?? null}), documentation = coalesce(documentation, ${f.documentation ?? null}),
               ai_usage = coalesce(ai_usage, ${f.ai_usage ?? null}),
+              phone_e164 = coalesce(phone_e164, ${e164Free(tx, f.phone ?? null)}),
+              -- Registrarse al webinar lo vuelve lead; si ya lo era, su estado no se toca.
+              status_changed_at = case when lead_status is null then now() else status_changed_at end,
+              lead_status = coalesce(lead_status, 'nuevo'),
               details = jsonb_set(${tx.json(p.topDetails as never)}::jsonb || details, '{eventos}',
                                   coalesce(details->'eventos', '{}'::jsonb) || ${tx.json(eventJson as never)}::jsonb),
               updated_at = now()

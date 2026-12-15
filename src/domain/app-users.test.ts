@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { estimatedMrr, followupCandidates, isActive, isPaying, realMrr, Snapshot, summarizeByPlan } from "./app-users";
+import { estimatedMrr, followupCandidates, inNoCardTrial, isActive, isPaying, looksLikeTestAccount, payState, realMrr, Snapshot, summarizeByPlan } from "./app-users";
 
 const now = new Date("2026-11-03T12:00:00Z");
 const daysAgo = (n: number) => new Date(now.getTime() - n * 86400000);
@@ -20,6 +20,20 @@ describe("snapshot de la app", () => {
     expect(Snapshot.safeParse({ generatedAt: now.toISOString(), users: [{ ...user, billingPeriod: null, mrrAmount: null, currency: null, currentPeriodEnd: null }] }).success).toBe(true);
     expect(Snapshot.safeParse({ generatedAt: now.toISOString(), users: [{ ...user, currency: "MXN" }] }).success).toBe(false);
     expect(Snapshot.safeParse({ generatedAt: now.toISOString(), users: [{ ...user, mrrAmount: -1 }] }).success).toBe(false);
+  });
+  it("acepta suscripciones semestrales (6 meses −10 %, nov-2026) y rechaza periodos desconocidos", () => {
+    const at = (billingPeriod: string) => Snapshot.safeParse({ generatedAt: now.toISOString(), users: [{ ...user, billingPeriod, mrrAmount: 629.17, currency: "mxn" }] }).success;
+    expect(at("semiannual")).toBe(true);
+    expect(at("quarterly")).toBe(false);
+  });
+  it("acepta un usuario v2 y sigue aceptando uno v1", () => {
+    const wrap = (u: unknown) => Snapshot.safeParse({ generatedAt: now.toISOString(), users: [u] }).success;
+    expect(wrap({ ...user, attribution: { utm_medium: "comunidad", utm_term: "k7m2qx" }, trialKind: "community", hasPaidInvoice: false, feedbackCount: 0, sessionsTotal: 3, notesTotal: 1 })).toBe(true);
+    expect(wrap({ ...user, attribution: null, trialKind: null })).toBe(true);
+    expect(wrap(user)).toBe(true);
+    expect(wrap({ ...user, attribution: { patientName: "x" } })).toBe(false); // el contrato sigue estricto
+    expect(wrap({ ...user, attribution: { utm_term: "x".repeat(201) } })).toBe(false);
+    expect(wrap({ ...user, sessionsTotal: -1 })).toBe(false);
   });
   it("rechaza cualquier campo extra (protección de datos de pacientes)", () => {
     const r = Snapshot.safeParse({ generatedAt: now.toISOString(), users: [{ ...user, patients: [{ name: "X" }] }] });
@@ -78,5 +92,40 @@ describe("MRR real de Stripe", () => {
     // Pro otorgado a mano: sin suscripción en Stripe (status "free", mrrAmount null) no es de pago
     expect(isPaying({ plan: "pro", status: "free", mrrCents: null, currency: null }, prices)).toBe(false);
     expect(isPaying({ plan: "free", status: "active", mrrCents: 10000, currency: "mxn" }, prices)).toBe(true);
+  });
+});
+
+describe("estado de pago y cuentas de prueba", () => {
+  it("payState distingue pago real, cortesía, prueba, cancelada y sin suscripción", () => {
+    expect(payState({ plan: "pro", status: "active", mrrCents: 69900, currency: "mxn" }, prices)).toBe("paying");
+    expect(payState({ plan: "pro", status: "active", mrrCents: 0, currency: "mxn" }, prices)).toBe("courtesy");
+    expect(payState({ plan: "pro", status: "trialing", mrrCents: 0, currency: "mxn" }, prices)).toBe("trial");
+    expect(payState({ plan: "free", status: "canceled", mrrCents: 0, currency: "mxn" }, prices)).toBe("cancelled");
+    expect(payState({ plan: "pro", status: "unpaid", mrrCents: 69900, currency: "mxn" }, prices)).toBe("cancelled");
+    expect(payState({ plan: "pro", status: "free", mrrCents: null, currency: null }, prices)).toBe("none");
+    expect(payState({ plan: "free", status: "free", mrrCents: 0, currency: null }, prices)).toBe("none");
+    // Versión vieja de la app sin dato real: plan de pago cuenta como pago
+    expect(payState({ plan: "pro", status: "active" }, prices)).toBe("paying");
+  });
+  it("looksLikeTestAccount: dominio de Ziora, correos desechables y alias +test", () => {
+    expect(looksLikeTestAccount("chris+test01@ziora-copilot.com")).toBe(true);
+    expect(looksLikeTestAccount("Eurídice@Ziora-Copilot.com")).toBe(true);
+    expect(looksLikeTestAccount("lagomap496@ebflyai.com")).toBe(true);
+    expect(looksLikeTestAccount("chris+j2@gmail.com")).toBe(true);
+    expect(looksLikeTestAccount("chris+dev12@gmail.com")).toBe(true);
+    expect(looksLikeTestAccount("alguien+prueba@gmail.com")).toBe(true);
+    expect(looksLikeTestAccount("psic.agape@gmail.com")).toBe(false);
+    expect(looksLikeTestAccount("rafacv2000@gmail.com")).toBe(false);
+    expect(looksLikeTestAccount("maria+consultorio@gmail.com")).toBe(false);
+    expect(looksLikeTestAccount("0250002@up.edu.mx")).toBe(false);
+    expect(looksLikeTestAccount("sin-arroba")).toBe(false);
+  });
+});
+
+describe("prueba sin tarjeta", () => {
+  it("inNoCardTrial", () => {
+    expect(inNoCardTrial({ trialKind: "community", trialEndsAt: new Date(now.getTime() + 86_400_000) }, now)).toBe(true);
+    expect(inNoCardTrial({ trialKind: "community", trialEndsAt: new Date(now.getTime() - 1) }, now)).toBe(false);
+    expect(inNoCardTrial({ trialKind: null, trialEndsAt: new Date(now.getTime() + 86_400_000) }, now)).toBe(false);
   });
 });

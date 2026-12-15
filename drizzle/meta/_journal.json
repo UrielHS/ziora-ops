@@ -85,6 +85,48 @@
       "when": 1794246113626,
       "tag": "0011_contenido_canales_revision",
       "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "7",
+      "when": 1794250742845,
+      "tag": "0012_leads_columnas",
+      "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "7",
+      "when": 1794260000000,
+      "tag": "0013_leads_backfill",
+      "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "7",
+      "when": 1794263794009,
+      "tag": "0014_cadencia",
+      "breakpoints": true
+    },
+    {
+      "idx": 15,
+      "version": "7",
+      "when": 1794276626759,
+      "tag": "0015_vendedor",
+      "breakpoints": true
+    },
+    {
+      "idx": 16,
+      "version": "7",
+      "when": 1794466532066,
+      "tag": "0016_comunidades",
+      "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "7",
+      "when": 1794510166581,
+      "tag": "0017_leads_redes",
+      "breakpoints": true
     }
   ]
 }

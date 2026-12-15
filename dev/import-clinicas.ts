@@ -14,6 +14,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import postgres from "postgres";
 import { parseCsv } from "../src/domain/marketing";
 import { normalizeEmail, toCity } from "../src/domain/contacts";
+import { normalizePhoneE164 } from "../src/domain/phone";
 
 const args = process.argv.slice(2);
 const file = args.find((a) => !a.startsWith("--"));
@@ -155,11 +156,13 @@ async function main() {
         if (p.contact) {
           const c = p.contact;
           const [row] = await tx`
-            insert into ops.contacts (name, email, phone, company, job_title, city, city_name, source, details)
-            values (${p.name}, ${c.email}, ${c.phone}, ${p.name}, 'Contacto general', ${c.city}::ops.city, ${c.cityName}, 'csv_import',
+            insert into ops.contacts (name, email, phone, phone_e164, owner_id, company, job_title, city, city_name, source, details)
+            values (${p.name}, ${c.email}, ${c.phone},
+                    (select ${normalizePhoneE164(c.phone)}::text where not exists (select 1 from ops.contacts where phone_e164 = ${normalizePhoneE164(c.phone)}::text)),
+                    ${owner.id}, ${p.name}, 'Contacto general', ${c.city}::ops.city, ${c.cityName}, 'csv_import',
                     ${tx.json({ fuente: "clinicas-privadas-zmg-pv-2026-12" })})
             on conflict (email) do update set
-              phone = coalesce(ops.contacts.phone, excluded.phone), company = coalesce(ops.contacts.company, excluded.company),
+              phone = coalesce(ops.contacts.phone, excluded.phone), owner_id = coalesce(ops.contacts.owner_id, excluded.owner_id), company = coalesce(ops.contacts.company, excluded.company),
               city = coalesce(ops.contacts.city, excluded.city), city_name = coalesce(ops.contacts.city_name, excluded.city_name)
             returning id`;
           for (const tag of ["clinic", "lead"]) {

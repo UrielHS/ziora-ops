@@ -3,10 +3,12 @@
  * El contrato del snapshot es estricto: si la app manda un campo no permitido (por ejemplo,
  * algo de un paciente), la sincronización completa se rechaza. Ver docs/API-ZIORA-APP.md.
  */
-import { and, eq, isNull, notInArray, sql } from "drizzle-orm";
+import { and, eq, isNotNull, isNull, notInArray, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { Db } from "@/db";
 import { appUserDaily, appUsers, planPrices } from "@/db/schema";
+import { resolveAttribution } from "./community-leads";
+import { linkSocialSignups } from "./social-links";
 import { monthlyValue, type BillingPeriod } from "./sales";
 
 export const SnapshotUser = z.strictObject({
@@ -21,11 +23,24 @@ export const SnapshotUser = z.strictObject({
   patientCount: z.number().int().min(0),
   sessionsLast30d: z.number().int().min(0).default(0),
   // Suscripción (opcionales: la app puede mandarlos o no)
-  billingPeriod: z.enum(["monthly", "annual"]).nullable().optional(),
+  billingPeriod: z.enum(["monthly", "semiannual", "annual"]).nullable().optional(),
   mrrAmount: z.number().min(0).max(10_000_000).nullable().optional(),
   currency: z.string().regex(/^[a-z]{3}$/).nullable().optional(),
   currentPeriodEnd: z.iso.datetime({ offset: true }).nullable().optional(),
   cancelAtPeriodEnd: z.boolean().optional(),
+  // Código de referido con el que se registró (la app lo manda desde nov-2026; versiones viejas no)
+  referredByCode: z.string().max(32).nullable().optional(),
+  // Snapshot v2 (Ops manda "v": 2): atribución de registro y señales de uso. Todo opcional para seguir aceptando v1.
+  attribution: z.strictObject({
+    utm_source: z.string().max(200).optional(), utm_medium: z.string().max(200).optional(), utm_campaign: z.string().max(200).optional(),
+    utm_content: z.string().max(200).optional(), utm_term: z.string().max(200).optional(),
+    gclid: z.string().max(200).optional(), fbclid: z.string().max(200).optional(), ref: z.string().max(200).optional(),
+  }).nullable().optional(),
+  trialKind: z.string().max(16).nullable().optional(),
+  hasPaidInvoice: z.boolean().optional(),
+  feedbackCount: z.number().int().min(0).optional(),
+  sessionsTotal: z.number().int().min(0).optional(),
+  notesTotal: z.number().int().min(0).optional(),
 });
 export const Snapshot = z.strictObject({
   generatedAt: z.iso.datetime({ offset: true }),
@@ -37,11 +52,16 @@ export type Snapshot = z.infer<typeof Snapshot>;
 export const ACTIVE_DAYS = 14;
 const DAY = 86_400_000;
 
+/** Prueba sin tarjeta vigente: llega con status "free", trialKind (community) y fin de prueba en el futuro. */
+export function inNoCardTrial(u: { trialKind: string | null; trialEndsAt: Date | null }, now: Date) {
+  return !!u.trialKind && !!u.trialEndsAt && u.trialEndsAt.getTime() > now.getTime();
+}
+
 export function isActive(lastActiveAt: Date | null, now: Date, days = ACTIVE_DAYS) {
   return !!lastActiveAt && now.getTime() - lastActiveAt.getTime() <= days * DAY;
 }
 
-type Price = { plan: string; priceMxn: number; billingPeriod: BillingPeriod; paying: boolean };
+export type Price = { plan: string; priceMxn: number; billingPeriod: BillingPeriod; paying: boolean };
 type Billing = { mrrCents?: number | null; currency?: string | null };
 type UserLike = { plan: string; status: string; lastActiveAt: Date | null; patientCount: number; removedAt?: Date | null } & Billing;
 
@@ -92,6 +112,40 @@ export function summarizeByPlan(users: UserLike[], prices: Price[], now: Date) {
   });
 }
 
+/** Cómo paga hoy una cuenta, según lo que mandó la app desde Stripe. */
+export type PayState = "paying" | "courtesy" | "trial" | "cancelled" | "none";
+
+/**
+ * paying = factura pagada > 0 (o plan de pago sin dato real); courtesy = suscripción activa que paga 0
+ * (cupón del 100 %, Pro otorgado a mano); trial = en prueba; cancelled = cancelada o con pago fallido;
+ * none = sin suscripción (plan gratis o Pro sin Stripe).
+ */
+export function payState(u: PayLike, prices: Price[]): PayState {
+  if (/trial/i.test(u.status)) return "trial";
+  if (u.status === "free") return "none";
+  if (CANCELLED.test(u.status)) return "cancelled";
+  if (isPaying(u, prices)) return "paying";
+  return realMrr(u) === 0 ? "courtesy" : "none";
+}
+
+// Dominios de correo desechable vistos en registros de prueba.
+const DISPOSABLE_DOMAINS = new Set(["ebflyai.com", "mailinator.com", "yopmail.com", "guerrillamail.com", "10minutemail.com", "temp-mail.org", "tempmail.com", "sharklasers.com"]);
+const INTERNAL_DOMAIN = "ziora-copilot.com";
+// Alias con "+" que el equipo usa para probar: +test, +dev, +qa, +demo, +prueba, +staging, +t1, +l2, +j2, +dev12…
+const TEST_PLUS_TAG = /\+(test|dev|qa|demo|prueba|staging|stg|tmp|[a-z]{1,2}\d{1,3})(\d*)?([._-]|$)/i;
+
+/** Cuenta que huele a prueba o interna: dominio de Ziora, correo desechable o alias "+test"-style. */
+export function looksLikeTestAccount(email: string) {
+  const e = email.trim().toLowerCase();
+  const at = e.lastIndexOf("@");
+  if (at < 0) return false;
+  const local = e.slice(0, at);
+  const domain = e.slice(at + 1);
+  if (domain === INTERNAL_DOMAIN || domain.endsWith(`.${INTERNAL_DOMAIN}`)) return true;
+  if (DISPOSABLE_DOMAINS.has(domain)) return true;
+  return TEST_PLUS_TAG.test(local);
+}
+
 export type FollowupReason = "paying_inactive" | "trial_ending";
 
 /** A quién conviene llamar: clientes de pago sin entrar 7+ días y trials que vencen en 4 días o menos. */
@@ -109,12 +163,26 @@ export function followupCandidates<T extends UserLike & { trialEndsAt: Date | nu
 
 const mxDay = (d: Date) => new Intl.DateTimeFormat("en-CA", { timeZone: "America/Mexico_City" }).format(d);
 
-/** Aplica un snapshot completo: upsert, marca bajas y guarda la foto diaria por plan. */
 /** Marca o desmarca una cuenta como de prueba. Se conserva entre sincronizaciones. */
 export async function setAppUserTest(db: Db, uid: string, isTest: boolean) {
   await db.update(appUsers).set({ isTest }).where(eq(appUsers.uid, uid));
 }
 
+/** Liga a su comunidad y post (por utm_term, o utm_content) a quien tiene atribución y aún no está ligado. */
+export async function linkCommunities(db: Db) {
+  const pending = await db.select({ uid: appUsers.uid, attribution: appUsers.attribution }).from(appUsers)
+    .where(and(isNull(appUsers.communityId), isNotNull(appUsers.attribution), sql`${appUsers.attribution} <> '{}'::jsonb`));
+  const cache = new Map<string, Awaited<ReturnType<typeof resolveAttribution>>>();
+  for (const p of pending) {
+    if (p.attribution.utm_medium !== "comunidad") continue;
+    const key = `${p.attribution.utm_term ?? ""}|${p.attribution.utm_content ?? ""}`;
+    let r = cache.get(key);
+    if (!r) { r = await resolveAttribution(db, p.attribution); cache.set(key, r); }
+    if (r.communityId) await db.update(appUsers).set({ communityId: r.communityId, communityPostId: r.postId }).where(eq(appUsers.uid, p.uid));
+  }
+}
+
+/** Aplica un snapshot completo: upsert, marca bajas y guarda la foto diaria por plan. */
 export async function applySnapshot(db: Db, snap: Snapshot, now = new Date()) {
   const toDate = (s?: string | null) => (s ? new Date(s) : null);
   const rows = snap.users.map((u) => ({
@@ -123,9 +191,16 @@ export async function applySnapshot(db: Db, snap: Snapshot, now = new Date()) {
     patientCount: u.patientCount, sessionsLast30d: u.sessionsLast30d,
     billingPeriod: u.billingPeriod ?? null, mrrCents: u.mrrAmount == null ? null : Math.round(u.mrrAmount * 100),
     currency: u.currency ?? null, currentPeriodEnd: toDate(u.currentPeriodEnd), cancelAtPeriodEnd: u.cancelAtPeriodEnd ?? false,
+    referredByCode: u.referredByCode ?? null,
+    attribution: (u.attribution ?? {}) as Record<string, string>, trialKind: u.trialKind ?? null,
+    hasPaidInvoice: u.hasPaidInvoice ?? null,
+    feedbackCount: u.feedbackCount ?? 0, sessionsTotal: u.sessionsTotal ?? 0, notesTotal: u.notesTotal ?? 0,
+    isTest: looksLikeTestAccount(u.email),
     syncedAt: now, removedAt: null,
   }));
 
+  // Los contadores solo se pisan si la app mandó v2; con un snapshot v1 se conservan los que había.
+  const v2 = snap.users.some((u) => u.sessionsTotal !== undefined || u.notesTotal !== undefined || u.feedbackCount !== undefined);
   await db.transaction(async (tx) => {
     for (let i = 0; i < rows.length; i += 500) {
       await tx.insert(appUsers).values(rows.slice(i, i + 500)).onConflictDoUpdate({
@@ -136,6 +211,15 @@ export async function applySnapshot(db: Db, snap: Snapshot, now = new Date()) {
           patientCount: sql`excluded.patient_count`, sessionsLast30d: sql`excluded.sessions_last_30d`,
           billingPeriod: sql`excluded.billing_period`, mrrCents: sql`excluded.mrr_cents`, currency: sql`excluded.currency`,
           currentPeriodEnd: sql`excluded.current_period_end`, cancelAtPeriodEnd: sql`excluded.cancel_at_period_end`,
+          // La atribución es permanente en la app: si el snapshot no trae código (o trae null), se conserva el que había.
+          referredByCode: sql`coalesce(excluded.referred_by_code, app_users.referred_by_code)`,
+          // Atribución y tipo de prueba también son permanentes: vacío o null no borran lo guardado.
+          attribution: sql`case when excluded.attribution = '{}'::jsonb then app_users.attribution else excluded.attribution end`,
+          trialKind: sql`coalesce(excluded.trial_kind, app_users.trial_kind)`,
+          hasPaidInvoice: sql`coalesce(excluded.has_paid_invoice, app_users.has_paid_invoice)`,
+          ...(v2 ? { feedbackCount: sql`excluded.feedback_count`, sessionsTotal: sql`excluded.sessions_total`, notesTotal: sql`excluded.notes_total` } : {}),
+          // La marca de prueba solo sube: la pone el equipo o la detección por correo, y nadie la quita al sincronizar.
+          isTest: sql`app_users.is_test or excluded.is_test`,
           syncedAt: sql`excluded.synced_at`, removedAt: sql`null`,
         },
       });
@@ -146,6 +230,9 @@ export async function applySnapshot(db: Db, snap: Snapshot, now = new Date()) {
         .where(and(isNull(appUsers.removedAt), notInArray(appUsers.uid, rows.map((r) => r.uid))));
     }
   });
+
+  await linkCommunities(db);
+  await linkSocialSignups(db, now);
 
   const prices = await db.select().from(planPrices);
   const current = await db.select().from(appUsers).where(and(isNull(appUsers.removedAt), eq(appUsers.isTest, false)));

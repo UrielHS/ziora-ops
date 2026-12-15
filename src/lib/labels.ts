@@ -103,8 +103,31 @@ export const CONTACT_TAG: Record<string, string> = {
 
 export const CONTACT_SOURCE: Record<string, string> = {
   manual: "Manual", luma: "Luma", notion: "Notion", linkedin: "LinkedIn", ai_tinkerers: "AI Tinkerers",
-  demo_form: "Formulario demo", ziora_app: "App Ziora", facebook_group: "Grupo FB", instagram: "Instagram", csv_import: "CSV",
+  demo_form: "Formulario demo", ziora_app: "App Ziora", facebook_group: "Grupo FB", instagram: "Instagram", tiktok: "TikTok", csv_import: "CSV",
   sheet_import: "Hoja de leads", event_ops: "Event Ops", referral: "Referido",
+  whatsapp_group: "Grupo WhatsApp", telegram_group: "Grupo Telegram", landing_comunidad: "Landing comunidad",
+};
+
+export const COMMUNITY_PLATFORM: Record<string, string> = {
+  facebook: "Facebook", whatsapp: "WhatsApp", telegram: "Telegram", linkedin: "LinkedIn", reddit: "Reddit",
+  discord: "Discord", asociacion: "Asociación", otro: "Otro",
+};
+export const COMMUNITY_PROMO_POLICY: Record<string, string> = {
+  desconocido: "Desconocida", si: "Permite promoción", no: "No permite promoción",
+  permiso_admin: "Con permiso del admin", dias_especificos: "Solo días específicos",
+};
+export const COMMUNITY_STATUS: Record<string, string> = {
+  por_revisar: "Por revisar", aprobada: "Aprobada", activa: "Activa", pausada: "Pausada",
+  sin_promocion: "Sin promoción", descartada: "Descartada",
+};
+export const COMMUNITY_KIND: Record<string, string> = { grupo: "Grupo", alianza: "Alianza" };
+export const MEMBERSHIP_STATUS: Record<string, string> = {
+  por_solicitar: "Por solicitar", solicitud_enviada: "Solicitud enviada", unida: "Unida",
+  rechazada: "Rechazada", nos_sacaron: "Nos sacaron", salio: "Salió",
+};
+export const BASE_MESSAGE_STATUS: Record<string, string> = { borrador: "Borrador", aprobado: "Aprobado", retirado: "Retirado" };
+export const COMMUNITY_POST_STATUS: Record<string, string> = {
+  planeado: "Planeado", publicado: "Publicado", omitido: "Omitido", espera_admin: "Espera al admin", borrado_admin: "Borrado por el admin",
 };
 
 /** Checklist de la sección 5 del brief GTM: debe estar completa para aprobar una pieza. */
@@ -199,3 +222,38 @@ export const FOLLOWUP_REASON: Record<string, string> = {
 };
 
 export const SOCIAL_PLATFORM = { instagram: "Instagram", facebook: "Facebook", tiktok: "TikTok", linkedin: "LinkedIn" } as const;
+
+export const SOCIAL_LEAD_TYPE = { psicologo: "Psicólogo/a", influencer: "Influencer" } as const;
+export const SOCIAL_TIER = { micro: "Micro", nano: "Nano", por_confirmar_pais: "Por confirmar país" } as const;
+export const INFLUENCER_STAGE = { opinion_recibida: "Opinión recibida", quiere_promover: "Quiere promover", acuerdo_cerrado: "Acuerdo cerrado", no_promueve: "No promueve" } as const;
+export const DEAL_KIND = { comision: "Comisión", pago_contenido: "Pago por contenido", otro: "Otro" } as const;
+
+export const LEAD_STATUS = {
+  nuevo: { label: "Nuevo", tone: "gray" },
+  contactado: { label: "Contactado", tone: "blue" },
+  respondio: { label: "Respondió", tone: "lilac" },
+  demo_agendada: { label: "Demo agendada", tone: "blue" },
+  en_trial: { label: "En trial", tone: "amber" },
+  pago: { label: "Pagó", tone: "green" },
+  perdido: { label: "Perdido", tone: "red" },
+} as const satisfies Record<string, { label: string; tone: Tone }>;
+
+export const LEAD_PRIORITY = {
+  // Prioridad ≠ segmento: la hoja MTW trae P1..P5 (un director COLD es P2 por ser B2B). HOT/WARM/COLD viven en `segment`.
+  1: { label: "Alta", tone: "red" },
+  2: { label: "Media", tone: "amber" },
+  3: { label: "Baja", tone: "gray" },
+} as const satisfies Record<number, { label: string; tone: Tone }>;
+
+export const ENROLLMENT_STATUS = {
+  activa: { label: "Activa", tone: "green" },
+  terminada: { label: "Terminada", tone: "gray" },
+  detenida: { label: "Detenida", tone: "amber" },
+} as const satisfies Record<string, { label: string; tone: Tone }>;
+
+export const SEQUENCE_CHANNEL = { email: "Correo", whatsapp: "WhatsApp" } as const;
+
+export const ACTIVITY_TYPE = {
+  nota: "Nota", whatsapp: "WhatsApp", correo: "Correo", llamada: "Llamada", reunion: "Reunión",
+  cambio_estado: "Cambio de estado", demo: "Demo", campana: "Campaña", secuencia: "Secuencia", sistema: "Sistema",
+} as const;

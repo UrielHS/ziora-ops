@@ -58,6 +58,28 @@ describeDb("usuarios de la app y seguimiento 1:1", async () => {
     await expect(f.completeFollowup(db, { id: trial.id, outcome: "otra vez", health: "green" })).rejects.toThrow(/ya se cerró/);
   });
 
+  it("guarda el código de referido del snapshot y lo conserva si el snapshot no lo trae", async () => {
+    const { db } = await import("@/db");
+    const { appUsers } = await import("@/db/schema");
+    const { applySnapshot, Snapshot } = await import("./app-users");
+    const { eq } = await import("drizzle-orm");
+    const now = new Date();
+    const uid = `ref-${now.getTime()}`;
+    const base = { uid, email: `${uid}@example.com`, plan: "free", status: "free", patientCount: 0, sessionsLast30d: 0 };
+    await applySnapshot(db, Snapshot.parse({ generatedAt: now.toISOString(), users: [{ ...base, referredByCode: "CHRIST-ERWK" }] }), now);
+    let [u] = await db.select().from(appUsers).where(eq(appUsers.uid, uid));
+    expect(u.referredByCode).toBe("CHRIST-ERWK");
+    await applySnapshot(db, Snapshot.parse({ generatedAt: now.toISOString(), users: [base] }), now);
+    [u] = await db.select().from(appUsers).where(eq(appUsers.uid, uid));
+    expect(u.referredByCode).toBe("CHRIST-ERWK");
+    await applySnapshot(db, Snapshot.parse({ generatedAt: now.toISOString(), users: [{ ...base, referredByCode: null }] }), now);
+    [u] = await db.select().from(appUsers).where(eq(appUsers.uid, uid));
+    expect(u.referredByCode).toBe("CHRIST-ERWK"); // la atribución es permanente en la app: null tampoco la borra
+    await applySnapshot(db, Snapshot.parse({ generatedAt: now.toISOString(), users: [{ ...base, referredByCode: "OTRO-CODE" }] }), now);
+    [u] = await db.select().from(appUsers).where(eq(appUsers.uid, uid));
+    expect(u.referredByCode).toBe("OTRO-CODE");
+  });
+
   it("una cuenta de prueba se conserva al sincronizar y no cuenta en el resumen ni en seguimientos", async () => {
     const { setAppUserTest } = await import("./app-users");
     const plan = `pt${tag}`;
@@ -77,5 +99,48 @@ describeDb("usuarios de la app y seguimiento 1:1", async () => {
 
     await f.suggestFollowups(db, now); // "yo" no entra hace 9 días y paga: sería candidata si no fuera de prueba
     expect(await db.select().from(followups).where(eq(followups.appUserUid, `yo-${tag}`))).toHaveLength(0);
+  });
+  it("el usuario queda ligado a su comunidad y post por utm_term, y la atribución no se pierde", async () => {
+    const { communities, communityPosts } = await import("@/db/schema");
+    const t = Date.now().toString(36);
+    const [community] = await db.insert(communities).values({ name: `Grupo ${t}`, platform: "facebook", url: `https://fb.com/${t}-a`, slug: `au-grupo-${t}` }).returning();
+    const code = ("k" + t).slice(-6).replace(/[^a-hj-km-np-z2-9]/g, "k").padStart(6, "k");
+    const [post] = await db.insert(communityPosts).values({ code, communityId: community.id }).returning();
+    const uid = `v2-${t}`;
+    const base = { uid, email: `${uid}@example.com`, plan: "free", status: "free", patientCount: 0, sessionsLast30d: 0 };
+    const attribution = { utm_medium: "comunidad", utm_campaign: "prueba-1-mes-202611", utm_term: code, utm_content: community.slug };
+    await applySnapshot(db, { generatedAt: now.toISOString(), users: [{ ...base, attribution, trialKind: "community", hasPaidInvoice: false, feedbackCount: 1, sessionsTotal: 3, notesTotal: 2 }] }, now);
+    let [row] = await db.select().from(appUsers).where(eq(appUsers.uid, uid));
+    expect(row).toMatchObject({ trialKind: "community", communityId: community.id, communityPostId: post.id, hasPaidInvoice: false, feedbackCount: 1, sessionsTotal: 3, notesTotal: 2 });
+    expect(row.attribution).toEqual(attribution);
+    // segundo snapshot sin atribución ni tipo de prueba (v1) → se conserva todo
+    await applySnapshot(db, { generatedAt: now.toISOString(), users: [base] }, now);
+    [row] = await db.select().from(appUsers).where(eq(appUsers.uid, uid));
+    expect(row).toMatchObject({ trialKind: "community", communityId: community.id, communityPostId: post.id, sessionsTotal: 3, hasPaidInvoice: false });
+    expect(row.attribution).toEqual(attribution);
+    await applySnapshot(db, { generatedAt: now.toISOString(), users: [{ ...base, attribution: null, trialKind: null, sessionsTotal: 5, notesTotal: 2, feedbackCount: 1 }] }, now);
+    [row] = await db.select().from(appUsers).where(eq(appUsers.uid, uid));
+    expect(row).toMatchObject({ trialKind: "community", sessionsTotal: 5 });
+    expect(row.attribution).toEqual(attribution);
+  });
+
+  it("sin post, liga por utm_content; entrada directa queda sin comunidad", async () => {
+    const { communities } = await import("@/db/schema");
+    const t = Date.now().toString(36);
+    const [community] = await db.insert(communities).values({ name: `Grupo ${t}`, platform: "whatsapp", url: `https://wa.me/${t}-b`, slug: `au-slug-${t}` }).returning();
+    const a = `slug-${t}`, b = `directo-${t}`, c = `otro-${t}`;
+    const mk = (uid: string, attribution: Record<string, string>) => ({ uid, email: `${uid}@example.com`, plan: "free", status: "free", patientCount: 0, sessionsLast30d: 0, attribution, trialKind: "community" });
+    await applySnapshot(db, { generatedAt: now.toISOString(), users: [
+      mk(a, { utm_medium: "comunidad", utm_content: community.slug }),
+      mk(b, { utm_source: "directo", utm_medium: "comunidad", utm_campaign: "prueba-1-mes-202611" }),
+      // utm_content coincide con la slug de una comunidad, pero no viene de una liga de comunidad: no se liga.
+      mk(c, { utm_medium: "cpc", utm_content: community.slug }),
+    ] }, now);
+    const [ra] = await db.select().from(appUsers).where(eq(appUsers.uid, a));
+    const [rb] = await db.select().from(appUsers).where(eq(appUsers.uid, b));
+    expect(ra).toMatchObject({ communityId: community.id, communityPostId: null });
+    const [rc] = await db.select().from(appUsers).where(eq(appUsers.uid, c));
+    expect(rc.communityId).toBeNull();
+    expect(rb).toMatchObject({ communityId: null, communityPostId: null, trialKind: "community" });
   });
 });

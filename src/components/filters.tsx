@@ -1,15 +1,9 @@
 import Link from "next/link";
 import { X } from "lucide-react";
 import { cn } from "@/components/ui";
+import { hrefWith } from "@/lib/sort";
 
 type Params = Record<string, string | undefined>;
-
-/** URL de la página con los parámetros dados (sin los vacíos). */
-export function hrefWith(basePath: string, sp: Params, changes: Params = {}) {
-  const merged = { ...sp, ...changes };
-  const qs = new URLSearchParams(Object.entries(merged).filter(([, v]) => v) as [string, string][]).toString();
-  return qs ? `${basePath}?${qs}` : basePath;
-}
 
 /**
  * Chips de los filtros aplicados, cada uno con su × para quitarlo, y "Limpiar todo".

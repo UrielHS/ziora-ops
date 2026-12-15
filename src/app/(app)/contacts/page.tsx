@@ -2,23 +2,30 @@ import Link from "next/link";
 import { and, count, desc, eq, exists, ilike, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import { Link2, Mail, MailX, Phone } from "lucide-react";
 import { createContact, importLeadsCsv, setConsent, updateContact } from "@/actions/contacts";
+import { addToLeadsAction } from "@/actions/leads";
 import { Avatar, Badge, btn, Card, cn, Field, inputCls, PageHeader, Select } from "@/components/ui";
 import { ActionForm, Modal, Submit } from "@/components/ui/form";
 import { db } from "@/db";
-import { accountContacts, accounts, contactConsents, demoRequests, cityEnum, contacts, contactSourceEnum, contactTagEnum, contactTags } from "@/db/schema";
+import { listUsers, userOptions } from "@/db/queries";
+import { accountContacts, accounts, contactConsents, demoRequests, cityEnum, contacts, contactSourceEnum, contactTagEnum, contactTags, sequences } from "@/db/schema";
+import { ActiveFilters } from "@/components/filters";
+import { contactEventFilter, listContactEvents } from "@/domain/contacts";
 import { fmtDate } from "@/lib/format";
 import { CITY, CONTACT_SOURCE, CONTACT_TAG } from "@/lib/labels";
-import { contactEventFilter, listContactEvents } from "@/domain/contacts";
-import { ActiveFilters } from "@/components/filters";
-import { requireUser } from "@/lib/session";
 import { DeleteButton } from "@/components/ui/delete-button";
+import { SortLabel } from "@/components/ui/sort";
+import { hrefWith, resolveSort } from "@/lib/sort";
+import { requirePagePermission } from "@/lib/session";
 
 export const dynamic = "force-dynamic";
 const PAGE = 40;
 type SP = {
   q?: string; tag?: string; mios?: string; city?: string; source?: string; consent?: string; webinar?: string; asistencia?: string;
-  page?: string; nuevo?: string;
+  page?: string; nuevo?: string; orden?: string; dir?: string;
 };
+
+const SORT_KEYS = ["nombre", "ciudad", "permiso", "actualizado", "alta"] as const;
+const TEXT_KEYS = ["nombre", "ciudad"] as const;
 
 const ZIORA_TAGS = ["psychologist", "lead", "clinic", "ziora_user"] as const;
 
@@ -37,6 +44,7 @@ function TagPicker({ selected = [] }: { selected?: string[] }) {
 }
 
 export default async function ContactsPage({ searchParams }: { searchParams: Promise<SP> }) {
+  const access = await requirePagePermission("leads.view");
   const sp = await searchParams;
   const page = Math.max(1, Number(sp.page ?? 1));
   const where: SQL[] = [];
@@ -50,25 +58,34 @@ export default async function ContactsPage({ searchParams }: { searchParams: Pro
     const asistencia = sp.asistencia === "asistio" || sp.asistencia === "no-asistio" ? sp.asistencia : undefined;
     where.push(contactEventFilter(sp.webinar, asistencia));
   }
-  // "Mis contactos": los de las cuentas (clínicas) donde la persona en sesión es responsable.
-  const me = await requireUser();
-  const ofMyAccounts = exists(db.select({ x: sql`1` }).from(accountContacts)
+  // "Mis contactos": de los que soy dueño, más los de las cuentas (clínicas) donde soy responsable.
+  const me = access.user.id;
+  const mine = or(eq(contacts.ownerId, me), exists(db.select({ x: sql`1` }).from(accountContacts)
     .innerJoin(accounts, eq(accounts.id, accountContacts.accountId))
-    .where(and(eq(accountContacts.contactId, contacts.id), eq(accounts.ownerId, me.id))));
-  if (sp.mios === "1") where.push(ofMyAccounts);
+    .where(and(eq(accountContacts.contactId, contacts.id), eq(accounts.ownerId, me)))))!;
+  if (sp.mios === "1") where.push(mine);
   const moreActive = [sp.city, sp.source, sp.consent, sp.webinar, sp.asistencia].filter(Boolean).length;
   const [webinars, [{ myContacts }]] = await Promise.all([
     listContactEvents(db),
-    db.select({ myContacts: sql<number>`count(*)::int` }).from(contacts).where(ofMyAccounts),
+    db.select({ myContacts: sql<number>`count(*)::int` }).from(contacts).where(mine),
   ]);
 
+  // Orden por columna (?orden=&dir=). Los vacíos (sin ciudad) siempre al final.
+  const sort = resolveSort(sp, { keys: SORT_KEYS, def: "actualizado", textKeys: TEXT_KEYS });
+  const SORT_COL = {
+    nombre: sql`lower(${contacts.name})`, ciudad: sql`lower(coalesce(${contacts.cityName}, case ${contacts.city}::text ${sql.join(Object.entries(CITY).map(([k, v]) => sql`when ${k} then ${v}`), sql` `)} end))`,
+    permiso: sql`coalesce(${contactConsents.optIn}, false)`, actualizado: sql`${contacts.updatedAt}`, alta: sql`${contacts.createdAt}`,
+  } as const;
+  const orderBy = sort.dir === "asc" ? sql`${SORT_COL[sort.key]} asc nulls last` : sql`${SORT_COL[sort.key]} desc nulls last`;
   const base = db
     .select({ c: contacts, optIn: contactConsents.optIn, optedOutAt: contactConsents.optedOutAt, evidence: contactConsents.evidence })
     .from(contacts)
     .leftJoin(contactConsents, and(eq(contactConsents.contactId, contacts.id), eq(contactConsents.channel, "email")))
     .where(and(...where));
+  const users = await listUsers();
+  const activeSequences = await db.select({ id: sequences.id, name: sequences.name }).from(sequences).where(eq(sequences.active, true)).orderBy(sequences.name);
   const [rows, [{ total }], [stats]] = await Promise.all([
-    base.orderBy(desc(contacts.updatedAt)).limit(PAGE).offset((page - 1) * PAGE),
+    base.orderBy(orderBy, desc(contacts.updatedAt)).limit(PAGE).offset((page - 1) * PAGE),
     db.select({ total: count() }).from(contacts).leftJoin(contactConsents, and(eq(contactConsents.contactId, contacts.id), eq(contactConsents.channel, "email"))).where(and(...where)),
     db.select({
       all: sql<number>`count(*)::int`,
@@ -102,11 +119,21 @@ export default async function ContactsPage({ searchParams }: { searchParams: Pro
           <Modal trigger="Importar hoja de leads" triggerClass={btn("secondary")} title="Importar hoja de leads (CSV)">
             <ActionForm action={importLeadsCsv}>
               <p className="text-sm text-muted">
-                Descarga la pestaña de la hoja como CSV (Archivo → Descargar → .csv) y súbela tal cual. Se toman las columnas
-                Nombre, Email, Teléfono, Rol, Pacientes/sem, Enfoque, Documentación, Usa IA y Ciudad; las demás se ignoran.
+                Descarga la pestaña de la hoja como CSV (Archivo → Descargar → .csv) y súbela tal cual. Se toman Prioridad, Segmento, Flag B2B,
+                Nombre, Email, Teléfono, Rol, Pacientes/sem, Enfoque, Documentación, Usa IA, Ciudad y asistencia; las demás se ignoran.
+                Basta con correo o teléfono.
               </p>
-              <p className="text-xs text-faint">Si el correo ya existe, solo se completan los datos que falten. Nada de esto pasa a Event Ops.</p>
+              <p className="text-xs text-faint">Si el contacto ya existe (mismo correo o teléfono), solo se completan los datos que falten. Nada de esto pasa a Event Ops.</p>
               <Field label="Archivo CSV"><input type="file" name="file" accept=".csv,text/csv" required className="text-sm" /></Field>
+              <Field label="Base de consentimiento" hint="Con qué permiso los contactamos. Sin base no entran a campañas ni cadencias.">
+                <Select name="consentSource" placeholder="Sin base de consentimiento" options={[["evento_luma", "Registro en Luma (Mexico Tech Week)"]]} />
+              </Field>
+              <Field label="Dueño de los leads nuevos">
+                <Select name="ownerId" placeholder="Sin dueño" options={userOptions(users)} />
+              </Field>
+              <Field label="Enrolar en secuencia" hint="Solo entran los que quedan en Nuevo o Contactado. El primer correo sale en la siguiente corrida horaria (08:00–20:00 CDMX); los demás pasos, a las 10:00 del día que tocan.">
+                <Select name="sequenceId" placeholder="Sin secuencia" options={activeSequences.map((s) => [s.id, s.name] as [string, string])} />
+              </Field>
               <Submit>Importar</Submit>
             </ActionForm>
           </Modal>
@@ -121,6 +148,15 @@ export default async function ContactsPage({ searchParams }: { searchParams: Pro
               </div>
               <Field label="Etiquetas"><TagPicker selected={["psychologist"]} /></Field>
               <Field label="Notas"><textarea name="notes" rows={2} className={inputCls} /></Field>
+              <div className="rounded-2xl border border-emerald/30 bg-mint/40 p-3">
+                <label className="flex items-center gap-2 text-sm font-semibold">
+                  <input type="checkbox" name="asLead" defaultChecked className="h-4 w-4 accent-[#059669]" /> Agregar a Leads (etapa «Nuevo»)
+                </label>
+                <p className="mt-1 text-xs text-muted">Sin esta casilla queda solo como contacto y no aparece en Leads.</p>
+                <Field label="Dueño" className="mt-2">
+                  <Select name="ownerId" defaultValue={access.user.id} placeholder="Sin dueño" options={userOptions(users)} />
+                </Field>
+              </div>
               <div className="rounded-2xl border border-line bg-white p-3">
                 <label className="flex items-center gap-2 text-sm font-semibold">
                   <input type="checkbox" name="optIn" className="h-4 w-4 accent-[#059669]" /> Tiene permiso para recibir correos
@@ -152,16 +188,18 @@ export default async function ContactsPage({ searchParams }: { searchParams: Pro
       {/* A la vista solo lo de todos los días; el resto en "Más filtros", que se abre solo si alguno está en uso. */}
       <form className="flex flex-col gap-2">
         <div className="flex flex-wrap items-center gap-2">
-          <input name="q" defaultValue={sp.q} placeholder="Nombre o correo" className={cn(inputCls, "w-56 rounded-full py-1.5")} />
+          <input name="q" defaultValue={sp.q} placeholder="Nombre o correo" aria-label="Buscar contacto" className={cn(inputCls, "w-56 rounded-full py-1.5")} />
           <Select name="tag" defaultValue={sp.tag} placeholder="Todas las etiquetas" className="w-auto rounded-full py-1.5 text-xs" options={Object.entries(CONTACT_TAG)} />
           <label className="flex cursor-pointer items-center gap-1.5 rounded-full border border-line bg-white px-3 py-1.5 text-xs font-semibold text-muted has-[:checked]:border-emerald/40 has-[:checked]:bg-mint has-[:checked]:text-emerald"
-            title="Contactos de las cuentas (clínicas) donde eres responsable">
+            title="Contactos de los que eres dueño y los de las cuentas (clínicas) donde eres responsable">
             <input type="checkbox" name="mios" value="1" defaultChecked={sp.mios === "1"} className="h-3.5 w-3.5 accent-[#059669]" />
             Mis contactos{myContacts > 0 ? ` (${myContacts})` : ""}
           </label>
           <button className={btn("ghost", "sm")}>Filtrar</button>
+          {sp.orden && <input type="hidden" name="orden" value={sp.orden} />}
+          {sp.dir && <input type="hidden" name="dir" value={sp.dir} />}
         </div>
-        <details open={moreActive > 0} className="group">
+        <details open={moreActive > 0}>
           <summary className="cursor-pointer select-none text-xs font-semibold text-muted hover:text-ink">
             Más filtros{moreActive > 0 ? ` · ${moreActive} en uso` : ""}
           </summary>
@@ -194,7 +232,11 @@ export default async function ContactsPage({ searchParams }: { searchParams: Pro
 
       <Card>
         <div className="hidden grid-cols-[minmax(0,2fr)_minmax(0,1fr)_minmax(0,2fr)_minmax(0,1fr)_auto] gap-3 border-b border-line px-5 py-2.5 md:grid">
-          {["Contacto", "Ciudad · origen", "Etiquetas", "Correo marketing", ""].map((h) => <span key={h} className="label">{h}</span>)}
+          <SortLabel k="nombre" label="Contacto" current={sort.key} dir={sort.dir} naturalDir="asc" />
+          <SortLabel k="ciudad" label="Ciudad · origen" current={sort.key} dir={sort.dir} naturalDir="asc" />
+          <span className="label">Etiquetas</span>
+          <SortLabel k="permiso" label="Correo marketing" current={sort.key} dir={sort.dir} />
+          <SortLabel k="actualizado" label="Actualizado" current={sort.key} dir={sort.dir} className="justify-self-end" />
         </div>
         {rows.length === 0 && <p className="p-6 text-sm text-muted">Sin contactos con estos filtros.</p>}
         {rows.map(({ c, optIn, optedOutAt, evidence }) => {
@@ -236,7 +278,21 @@ export default async function ContactsPage({ searchParams }: { searchParams: Pro
                   {c.email && <a href={`mailto:${c.email}`} className={btn("ghost", "sm")}><Mail className="h-3.5 w-3.5" />{c.email}</a>}
                   {c.phone && <span className={btn("ghost", "sm")}><Phone className="h-3.5 w-3.5" />{c.phone}</span>}
                   {c.eventOpsContactId && <a href={`${eventOps}/contacts/${c.eventOpsContactId}`} target="_blank" className={btn("secondary", "sm")}><Link2 className="h-3.5 w-3.5" />Ver origen en Event Ops</a>}
+                  {c.leadStatus && <Link href={`/leads/${c.id}`} className={btn("primary", "sm")}>Ver ficha de lead</Link>}
                 </div>
+                {!c.leadStatus && (
+                  <div className="rounded-2xl border border-emerald/30 bg-mint/40 p-4">
+                    <p className="text-sm font-bold">No está en Leads</p>
+                    <p className="mt-0.5 text-xs text-muted">Es solo un contacto. Agrégalo para trabajarlo en el embudo.</p>
+                    <ActionForm action={addToLeadsAction} className="mt-3 flex flex-wrap items-end gap-2">
+                      <input type="hidden" name="id" value={c.id} />
+                      <Field label="Dueño">
+                        <Select name="ownerId" defaultValue={c.ownerId ?? access.user.id} placeholder="Sin dueño" className="w-auto" options={userOptions(users)} />
+                      </Field>
+                      <Submit>Agregar a Leads</Submit>
+                    </ActionForm>
+                  </div>
+                )}
                 {(c.jobTitle || c.patientsPerWeek || c.approach || c.documentation || c.aiUsage) && (
                   <div className="rounded-2xl border border-line bg-white p-4">
                     <p className="text-sm font-bold">Perfil del lead</p>
